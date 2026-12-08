@@ -5,7 +5,7 @@
 **Genre:** turn-based card game, solo versus 1–3 deterministic AI opponents.
 **Session length:** one round is 2–6 minutes (2 players) to 8–12 minutes (4 players, stacking).
 **Platforms:** a StarHermit engine script game (engine 1.59.0, host API 1.59): played natively by the StarHermit client and in desktop and mobile browsers (portrait and landscape) by the engine's web runtime, from one package.
-**Rendering:** a `starhermit:scene` lounge table (felt, wood rim, pendant-lamp pool of light, discard pile, draw-pile stack, opponents' face-down fans) with looks per graphics level and post effects, under a `starhermit:ui` layer that carries every control.
+**Rendering:** a `starhermit:scene` lounge table (felt, wood rim, pendant-lamp pool of light, draw-pile stack, opponents' face-down fans, colour glow; the discard is a UI card) with looks per graphics level and post effects, under a `starhermit:ui` layer that carries every control.
 
 ## 1. Overview and file map
 
