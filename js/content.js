@@ -237,6 +237,36 @@
     };
   }
 
+  const UTC_DAY = 86400000;
+  function utcDate(ms) {
+    let days = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / UTC_DAY)) : 0;
+    const cycles = Math.floor(days / 146097);
+    let year = 1970 + 400 * cycles;
+    days %= 146097;
+    const leap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    while (days >= (leap(year) ? 366 : 365)) days -= leap(year++) ? 366 : 365;
+    const months = [31, leap(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let month = 0;
+    while (days >= months[month]) days -= months[month++];
+    return year + '-' + String(month + 1).padStart(2, '0') + '-' + String(days + 1).padStart(2, '0');
+  }
+
+  function weeklyForTime(ms) {
+    const day = Math.max(0, Math.floor(ms / UTC_DAY));
+    const monday = Math.max(0, day - (day + 3) % 7);
+    const date = utcDate(monday * UTC_DAY);
+    const variant = Math.floor(monday / 7) % 4;
+    return {
+      id: 'weekly-' + date, date, variant,
+      config: {
+        seed: 'weekly:' + date, contentId: 'weekly-' + date, contentVersion: CONTENT_VERSION,
+        playerCount: variant === 3 ? 4 : 3, stacking: variant === 0, drawToMatch: variant === 1,
+        ...(variant === 2 ? { swapHands: true } : {}), ...(variant === 3 ? { teams: true } : {}),
+        assists: { hint: false, undo: false },
+      },
+    };
+  }
+
   /* ---------------- challenges ---------------- */
   const CHALLENGES = [
     {
@@ -378,6 +408,6 @@
   global.CEContent = {
     CONTENT_VERSION, THEMES, DEFAULT_THEME, CVD_PALETTES,
     JOURNEY, journeyConfig, journeyTheme, goalMet,
-    LESSONS, rigLessonState, dailyForDate, CHALLENGES, validateAll,
+    LESSONS, rigLessonState, dailyForDate, utcDate, weeklyForTime, CHALLENGES, validateAll,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

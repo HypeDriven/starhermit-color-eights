@@ -42,13 +42,19 @@ import { SUIT, drawGlyph, type GlyphName } from "./glyphs.ts";
 import { tr, N } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import {
-  app, cardHex, cardLabel, challengesScreen, chooseColor, clearOverlay, closeOverlay, colorChoicePending, colorLabel, copyInvite, doUndo, drawCard,
+  app, flightOffset, callLastCard, cardHex, cardLabel, challengesScreen, chooseColor, chooseSwap, clearOverlay, closeOverlay, colorChoicePending, colorLabel, copyInvite, doUndo, drawCard,
   goalText, journeyScreen, labelFromEnglish, learnScreen, mode, modeCtx, nextLesson, nextStage, openSettings, paletteHex, pauseGame, playCard,
   playerName, practiceSetup, progress, quitWithoutSaving, reasonText, restartRound, resumeRound, resumeSnapshot, saveAndQuit, session, settings,
-  showHint, signIn, stageIntro, startChallenge, startDaily, startJourneyStage, startLesson, startPractice, tableLive, titleScreen,
+  continueSeries, roundOutcome, seriesOpen, showHint, signIn, stageIntro, startChallenge, startDaily, startJourneyStage, startLesson, startPractice, startSeries, swapChoicePending, tableLive, titleScreen,
+  boardsScreen, historyScreen, onlineScreen, selectBoard, startWeekly, toast,
 } from "./main.ts";
 import { isDetailed } from "./style.ts";
 import { sfx } from "./audio.ts";
+import { currentSeries } from "./series.ts";
+import { SERIES_TARGETS, TWIST_HAND, type SeriesRecord } from "./series-model.ts";
+import { drawOnlineLobby } from "./online.ts";
+import { BOARD_KEYS, boardPeriod, type BoardKey } from "./period-boards.ts";
+import { exportOpponentHistory } from "./opponent-history.ts";
 
 // ------------------------------------------------------------------ layout
 interface Layout { lw: number; lh: number; sc: number; narrow: boolean; short: boolean; veryShort: boolean }
@@ -113,7 +119,8 @@ function alpha(hex: string, a: number): string {
   if (a >= 1) return hex;
   return hex.slice(0, 7) + Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, "0");
 }
-function keyHint(action: string): string {
+function keyHint(action: string, touchSized = false): string {
+  if (touchSized) return "";
   const k = bindingLabel(action, "keyboard");
   return k ? ` (${k})` : "";
 }
@@ -154,11 +161,15 @@ export function drawScreens(): void {
   switch (app.screen) {
     case "title": titleScreen_(L); break;
     case "practice": practiceScreen(L); break;
+    case "series": seriesScreen(L); break;
     case "journey": journeyScreen_(L); break;
     case "challenges": challengesScreen_(L); break;
     case "learn": learnScreen_(L); break;
     case "game": gameScreen(L); break;
     case "results": resultsScreen(L); break;
+    case "boards": boardsScreen_(L); break;
+    case "history": historyScreen_(L); break;
+    case "online": screen("online", L, 460, w => drawOnlineLobby(w, titleScreen)); break;
   }
   overlays(L);
   if (app.focusNext) {
@@ -196,19 +207,24 @@ function accountLine(): string {
 }
 function titleScreen_(L: Layout): void {
   screen("title", L, 460, (w) => {
-    art("key-art", keyArt, w, L.short ? 96 : clamp(120, L.lh * 0.26, 300), "key-art");
+    art("key-art", keyArt, w, L.short ? 96 : clamp(120, L.lh * (L.narrow ? 0.2 : 0.26), 300), "key-art");
     heading(L.lw < 520 ? "h1-small" : "h1", "Color Eights", w, "title-heading");
     para(tr("Match the discard by color or rank. Empty your hand first."), w, "tagline", "tagline", true);
     para(accountLine(), w, "tagline", "account-line", true);
     if (app.signedOut) para(tr("starhermit.signedOut"), w, "tagline", "signed-out", true);
     const buttons: Btn[] = [];
     if (resumeSnapshot()) buttons.push({ id: "btn-resume-round", text: tr("Resume round"), style: PRIMARY(), act: resumeRound });
+    const series = currentSeries();
     buttons.push(
       { id: "btn-practice", text: tr("Practice"), style: PRIMARY(), act: practiceSetup },
+      { id: "btn-series", text: series && series.phase !== "complete" ? tr("Resume series") : tr("Series"), act: seriesOpen },
       { id: "btn-journey", text: tr("Journey"), act: journeyScreen },
       { id: "btn-daily", text: tr("Daily Challenge"), act: startDaily },
       { id: "btn-challenges", text: tr("Challenges"), act: challengesScreen },
       { id: "btn-learn", text: tr("Learn"), act: learnScreen },
+      { id: "btn-online-tables", text: tr("Online tables"), act: onlineScreen },
+      { id: "btn-leaderboards", text: tr("Leaderboards"), act: boardsScreen },
+      { id: "btn-opponent-history", text: tr("Opponent history"), act: historyScreen },
       { id: "btn-settings", text: tr("Settings"), act: openSettings },
     );
     if (platform.inviteLink()) buttons.push({ id: "btn-invite", text: tr("starhermit.invite"), act: () => void copyInvite() });
@@ -230,8 +246,11 @@ function practiceScreen(L: Layout): void {
     heading(L.lw < 520 ? "h1-small" : "h1", tr("Practice"), w, "practice-heading");
     para(tr("Unranked. Optional undo assist."), w, "tagline", "practice-sub", true);
     fieldRow("set-players", tr("Players"), w, () => {
-      const i = ui.id("set-players").select(tr("Players"), f.players - 2, ["2", "3", "4"]);
-      if (i !== f.players - 2) f.players = i + 2;
+      if (f.teams) ui.style(__l10nStyle({ minHeight: 44 })).id("fixed-seats").button(tr("Four seats"), { disabled: true });
+      else {
+        const i = ui.id("set-players").select(tr("Players"), f.players - 2, ["2", "3", "4"]);
+        if (i >= 0 && i < 3) f.players = i + 2;
+      }
     });
     fieldRow("set-level", tr("Opponent skill"), w, () => {
       const levels = ["easy", "medium", "hard"];
@@ -245,12 +264,101 @@ function practiceScreen(L: Layout): void {
         if (next !== cur) set(next);
       }, { width: w, padding: { top: 4, bottom: 4 } });
     };
+    heading("h2", tr("House rules"), w, "house-rules-title", false);
     check("set-stacking", tr("Stacking (Draw cards stack)"), settings.stacking, (v) => platform.setSetting("stacking", v));
     check("set-draw-to-match", tr("Draw-to-match (draw up to 3)"), settings.drawToMatch, (v) => platform.setSetting("drawToMatch", v));
+    check("set-teams", tr("Partners (2 vs 2)"), f.teams, v => { f.teams = v; });
+    check("set-call-last", tr("Call your last card"), f.callLast, v => { f.callLast = v; });
+    check("set-swap-hands", tr("Zero and seven swap hands"), f.swapHands, v => { f.swapHands = v; });
     check("set-undo", tr("Undo assist"), f.undo, (v) => { f.undo = v; });
     button({ id: "btn-start-round", text: tr("Start round"), style: PRIMARY(), act: startPractice }, w);
     button({ id: "btn-back", text: tr("Back"), act: titleScreen }, w);
   });
+}
+
+const BOARD_LABEL: Record<BoardKey, string> = {
+  "high-score": N("All-time"), "daily-score": N("Daily board"), "weekly-score": N("Weekly board"),
+};
+const WEEKLY_RULE = [N("Stacking"), N("Draw-to-match"), N("Zero and seven swap hands"), N("Partners (2 vs 2)")];
+function boardsScreen_(L: Layout): void {
+  screen("boards", L, 460, w => {
+    const board = app.boardKey;
+    heading("h1-small", tr("Leaderboards"), w, "boards-heading");
+    const i = ui.id("board-choice").select(tr("Leaderboard"), BOARD_KEYS.indexOf(board), BOARD_KEYS.map(key => tr(BOARD_LABEL[key])));
+    const next = BOARD_KEYS[i];
+    if (next && next !== board) selectBoard(next);
+    if (board !== "high-score") {
+      para(tr("Period started {date} (UTC)", { date: boardPeriod(board) }), w, "tagline", "board-period", true);
+      if (board === "weekly-score") {
+        const rule = WEEKLY_RULE[C.weeklyForTime(platform.nowMs()).variant];
+        if (rule) para(tr(rule), w, "body", "weekly-rule", true);
+      }
+      button({ id: "btn-play-board", text: board === "daily-score" ? tr("Play daily challenge") : tr("Play weekly challenge"), style: PRIMARY(),
+        act: board === "daily-score" ? startDaily : startWeekly }, w);
+    }
+    const view = app.boardView;
+    if (!view) para(tr("Loading scores…"), w, "body", "board-loading", true);
+    else {
+      para(tr(view.device ? "Scores on this device" : "Global scores"), w, "tagline", "board-source", true);
+      if (!view.rows.length) para(tr("No scores yet."), w, "body", "board-empty", true);
+      for (const [index, row] of view.rows.entries()) {
+        para(tr("#{rank} · {name} · {n} points", { rank: row.rank, name: row.name, n: row.score }), w, "body", `board-score-${index}`);
+      }
+    }
+    button({ id: "btn-back", text: tr("Back"), act: titleScreen }, w);
+  });
+}
+
+const HISTORY_OUTCOME = { won: N("Won"), lost: N("Lost"), "other-won": N("Another seat won") };
+function historyScreen_(L: Layout): void {
+  screen("history", L, 460, w => {
+    heading("h1-small", tr("Opponent history"), w, "history-heading");
+    const rows = app.historyRows;
+    if (!rows.length) para(tr("Finish a hand to see opponent history."), w, "body", "history-empty", true);
+    else {
+      const i = ui.id("opponent-choice").select(tr("Opponent"), app.historyIndex, rows.map(row => row.name));
+      const entry = rows[i];
+      if (entry) {
+        app.historyIndex = i;
+        para(tr("{games} played · {n} points against you", { games: entry.games, n: entry.pointsAgainst }), w, "body", "history-total", true);
+        button({ id: "btn-export-opponent", text: tr("Export opponent history"), act: () => {
+          void exportOpponentHistory(entry).catch(() => toast(tr("Could not export opponent history.")));
+        } }, w);
+        for (const [index, match] of entry.recent.entries()) {
+          const date = C.utcDate(match.date);
+          para(tr("{date} · {outcome} · {n} points against you", { date, outcome: tr(HISTORY_OUTCOME[match.outcome]), n: match.pointsAgainst }), w, "body", `history-match-${index}`);
+        }
+      }
+    }
+    button({ id: "btn-back", text: tr("Back"), act: titleScreen }, w);
+  });
+}
+
+function seriesScreen(L: Layout): void {
+  const f = app.seriesSetup;
+  screen("series", L, 460, (w) => {
+    heading(L.lw < 520 ? "h1-small" : "h1", tr("Series"), w, "series-heading");
+    para(tr("Keep the same seats across hands. Hand 2 is the only hand with draw stacking."), w, "tagline", "series-rules", true);
+    para(tr("After hand 2, the sole leader wins once they reach the target."), w, "body", "series-finish-rule", true);
+    fieldRow("series-players", tr("Players"), w, () => {
+      f.players = ui.id("series-players").select(tr("Players"), f.players - 2, ["2", "3", "4"]) + 2;
+    });
+    fieldRow("series-level", tr("Opponent skill"), w, () => {
+      const levels = ["easy", "medium", "hard"];
+      const i = ui.id("series-level").select(tr("Opponent skill"), levels.indexOf(f.level), [tr("easy"), tr("medium"), tr("hard")]);
+      f.level = levels[i] ?? f.level;
+    });
+    fieldRow("series-target", tr("Target score"), w, () => {
+      const i = ui.id("series-target").select(tr("Target score"), SERIES_TARGETS.indexOf(f.target), SERIES_TARGETS.map(String));
+      f.target = SERIES_TARGETS[i] ?? f.target;
+    });
+    button({ id: "btn-start-series", text: tr("Start series"), style: PRIMARY(), act: startSeries }, w);
+    button({ id: "btn-back", text: tr("Back"), act: titleScreen }, w);
+  });
+}
+
+function seriesScores(series: SeriesRecord): string {
+  return series.seats.map((seat) => `${seat.isAI ? seat.name : tr("You")} ${series.scores[seat.id] ?? 0}`).join(" · ");
 }
 
 function journeyScreen_(L: Layout): void {
@@ -387,7 +495,8 @@ function drawCardButton(r: ui.Rect, card: Card, o: CardLook, sc: number): void {
   cardText(x, y, w, h, glyphOf(card), cardLabel(card), o.size * sc, a, false);
 }
 function drawDiscard(r: ui.Rect, card: Card | undefined, size: number, sc: number): void {
-  const { x, y, width: w, height: h } = r;
+  const { x, width: w, height: h } = r;
+  const y = r.y + flightOffset() * 220 * sc;
   const rad = 9.6 * sc;
   const detailed = isDetailed();
   if (detailed) draw.roundRect(x - 1, y + 6 * sc, w + 2, h, rad, "#000000aa");
@@ -420,20 +529,28 @@ function drawPileFace(r: ui.Rect, text: string, disabled: boolean, hovered: bool
 
 // ------------------------------------------------------------------ the table
 function modeTitle(): string {
-  const titles: Record<string, string> = { practice: N("Practice"), journey: N("Journey"), daily: N("Daily"), challenge: N("Challenge"), learn: N("Learn") };
+  const titles: Record<string, string> = { practice: N("Practice"), journey: N("Journey"), daily: N("Daily"), weekly: N("Weekly challenge"), online: N("Online table"), challenge: N("Challenge"), learn: N("Learn") };
   if (mode === "journey" && modeCtx?.stage) return `${modeCtx.stage.index}. ${tr(modeCtx.stage.name)}`;
   if (mode === "challenge" && modeCtx?.challenge) return tr(modeCtx.challenge.name);
   if (mode === "learn" && modeCtx?.lesson) return tr(modeCtx.lesson.title);
+  if (mode === "series") return tr("Series · Hand {n}", { n: currentSeries()?.hand ?? 1 });
   return mode && titles[mode] ? tr(titles[mode]!) : "Color Eights";
 }
-function turnText(): string {
+function turnText(canCall: boolean): string {
   const s = session!;
   const st = s.state;
   let t: string;
   if (st.pendingColorChoice) {
-    t = st.pendingColorChoice.player === 0 ? tr("Choose a color") : tr("{name} is choosing a color", { name: playerName(st.players[st.pendingColorChoice.player]!.id) });
+    const chooser = st.players[st.pendingColorChoice.player]!.id;
+    t = chooser === s.humanId ? tr("Choose a color") : tr("{name} is choosing a color", { name: playerName(chooser) });
+  } else if (st.pendingSwapChoice) {
+    const chooser = st.players[st.pendingSwapChoice.player]!.id;
+    t = chooser === s.humanId ? tr("Choose a hand to swap") : tr("{name} is choosing a hand to swap", { name: playerName(chooser) });
+  } else if (canCall) {
+    t = tr("Call your last card");
   } else {
-    t = s.isHumanTurn() ? tr("Your turn") : tr("{name} is thinking…", { name: playerName(st.players[st.currentPlayer]!.id) });
+    const name = playerName(st.players[st.currentPlayer]!.id);
+    t = s.isHumanTurn() ? tr("Your turn") : mode === "online" ? tr("{name}’s turn", { name }) : tr("{name} is thinking…", { name });
   }
   if (st.config.turnTimerSec && s.isHumanTurn() && s.turnTimeLeft() > 0) t += ` (${Math.ceil(s.turnTimeLeft())}s)`;
   return t;
@@ -446,6 +563,9 @@ function gameScreen(L: Layout): void {
   const live = tableLive();
   const la = R.legalActions(st, s.humanId);
   const canDraw = la.ok && la.actions.some((a) => a.type === "draw");
+  const canCall = la.ok && la.actions.some((a) => a.type === "callLast");
+  const me = st.players.find((p) => p.id === s.humanId)!;
+  const partner = R.partnerOf(st, s.humanId);
   const playable = new Set(la.ok ? la.actions.filter((a) => a.type === "play").map((a) => a.cardId!) : []);
   const bodySize = clamp(14, 2 * vw, 18);
 
@@ -473,7 +593,18 @@ function gameScreen(L: Layout): void {
       // lesson banner, turn label, colour chip, opponents
       add(ui.column("table-info", () => {
         if (mode === "learn" && modeCtx?.lesson) para(tr(modeCtx.lesson.text), Math.min(L.lw - 26, 620), "lesson-banner", "lesson-banner", true, clamp(14, 2.2 * vw, 18));
-        ui.style(__l10nStyle("turn-label"), __l10nStyle({ text: { size: clamp(15, 2.4 * vw, 20) } })).id("turn-label").label(turnText());
+        const series = mode === "series" ? currentSeries() : null;
+        if (series) {
+          const width = Math.min(L.lw - 28, 500);
+          para(seriesScores(series) + " / " + series.target, width, "body", "series-scores", true);
+          if (series.hand === TWIST_HAND) para(tr("Twist hand: Draw cards can stack."), width, "goal-line", "series-twist", true);
+        }
+        ui.style(__l10nStyle("turn-label"), __l10nStyle({ text: { size: clamp(15, 2.4 * vw, 20) } })).id("turn-label").label(turnText(canCall));
+        if (st.config.callLast) {
+          if (ui.style(...__l10nStyle(canCall ? PRIMARY() : ["btn"])).id("btn-call-last").button(tr("Call last card"), { disabled: !canCall || !live })) callLastCard();
+        }
+        if (app.feed.length) para(app.feed.join(" · "), Math.min(L.lw - 28, 620), "goal-line", "play-feed", true, bodySize);
+        if (app.ruleNotice) para(app.ruleNotice.text, Math.min(L.lw - 28, 500), "body", "rule-notice", true, bodySize);
         ui.row("color-chip", () => {
           const dot = Math.round(bodySize * 1.6);
           const c = st.currentColor;
@@ -488,15 +619,22 @@ function gameScreen(L: Layout): void {
           });
           ui.style(__l10nStyle("chip-text"), __l10nStyle({ text: { size: clamp(14, 2.2 * vw, 18) } })).id("color-chip-text").label(colorLabel(c) + (st.pendingDraw > 0 ? " · " + tr("draw {n} pending", { n: st.pendingDraw }) : ""));
         }, { spacing: 7, align: "center" });
-        ui.style(__l10nStyle("draw-count"), __l10nStyle({ text: { size: clamp(14, 2 * vw, 17) } })).id("opponents").label(st.players.slice(1).map((p) => `${p.name}: ${p.hand.length}`).join(" · "));
+        const opponents = st.players.filter((p) => p.id !== s.humanId).map((p) => p.id === partner
+          ? `${tr("Partner: {name}", { name: p.name })} (${p.hand.length})` : `${p.name}: ${p.hand.length}`).join(" · ");
+        if (partner || mode === "online") para(opponents, L.lw - 22, "draw-count", "opponents", true, bodySize);
+        else {
+          const close = st.players.some((p) => p.id !== s.humanId && p.hand.length <= 2);
+          ui.style(__l10nStyle(close ? "turn-label" : "draw-count"), __l10nStyle({ text: { size: clamp(18, 2.6 * vw, close ? 28 : 23) } })).id("opponents").label(opponents);
+        }
       }, { align: "center", spacing: L.veryShort ? 2 : 5, width: L.lw }));
 
       // the draw pile and the discard top
       add(ui.row("table-cards", () => {
-        const drawText = tr("Draw ({n})", { n: st.drawPile.length });
-        const res = ui.id("btn-draw").widget(tr("Draw from the pile, {n} cards left", { n: st.drawPile.length }), {
+        const keeping = st.pendingDrawnPlay != null && st.players[st.pendingDrawnPlay.player]?.id === s.humanId;
+        const drawText = keeping ? tr("Keep card") : st.pendingDraw > 0 ? `+${st.pendingDraw}` : tr("Draw ({n})", { n: st.drawPile.length });
+        const res = ui.id("btn-draw").widget(keeping ? tr("Keep card") : tr("Draw from the pile, {n} cards left", { n: st.drawPile.length }), {
           role: "button", size: { width: pileW, height: pileH + 6 }, disabled: !canDraw || !live,
-          draw: (rr, ws) => drawPileFace(rr, drawText, !canDraw, ws.hovered, clamp(13, 2 * vw, 16), ws.scale),
+          draw: (rr, ws) => drawPileFace(rr, drawText, !canDraw, ws.hovered, st.pendingDraw > 0 ? clamp(26, 4 * vw, 34) : clamp(13, 2 * vw, 16), ws.scale),
         });
         if (res.activated) { sfx("select"); drawCard(); }
         const top = R.topDiscard(st);
@@ -506,12 +644,13 @@ function gameScreen(L: Layout): void {
       }, { spacing: 14, align: "center" }));
 
       // the hand, wrapping (flex-wrap) into rows
-      const me = st.players[0]!;
       const gap = 6.4;
       const maxW = L.lw - 16;
       const hinted = app.hint?.cardId ?? null;
       add(ui.row("hand", () => {
-        for (const card of me.hand) {
+        // Shown grouped by colour, then rank (wilds last); the rules keep their own order.
+        const order = (c: Card): string => `${c.color ? (R.COLORS as ColorId[]).indexOf(c.color) : 9}|${c.kind === "number" ? "0" + c.rank : c.kind}`;
+        for (const card of [...me.hand].sort((a, b) => order(a).localeCompare(order(b)))) {
           const ok = playable.has(card.id);
           const why = ok ? null : R.explainInvalid(st, s.humanId, card.id);
           const res = ui.id(`card-${card.id}`).widget(cardLabel(card), {
@@ -525,8 +664,8 @@ function gameScreen(L: Layout): void {
 
       // the action row
       const acts: { id: string; text: string; act: () => void }[] = [];
-      if (st.config.assists?.hint) acts.push({ id: "btn-hint", text: mode === "learn" ? tr("Hint") : tr("Hint") + keyHint("hint"), act: showHint });
-      if (s.canUndo()) acts.push({ id: "btn-undo", text: tr("Undo") + keyHint("undo"), act: doUndo });
+      if (st.config.assists?.hint) acts.push({ id: "btn-hint", text: mode === "learn" ? tr("Hint") : tr("Hint") + keyHint("hint", L.lw < 520), act: showHint });
+      if (s.canUndo()) acts.push({ id: "btn-undo", text: tr("Undo") + keyHint("undo", L.lw < 520), act: doUndo });
       if (mode === "learn" && modeCtx?.lesson) { const ls = modeCtx.lesson; acts.push({ id: "btn-restart-lesson", text: tr("Restart lesson"), act: () => startLesson(ls) }); }
       add(ui.row("action-row", () => {
         for (const a of acts) if (ui.style(__l10nStyle("btn"), __l10nStyle({ text: { size: bodySize } })).id(a.id).button(a.text, { disabled: !live })) { sfx("select"); a.act(); }
@@ -540,6 +679,12 @@ function gameScreen(L: Layout): void {
     if (scroll) ui.scrollArea("game-scroll", { width: L.lw, height: availH }, main, { padding: 0 });
     else main();
   }, { width: L.lw, height: availH });
+  if (app.stamp) {
+    const text = app.stamp.text;
+    ui.place("attack-stamp", { anchor: "top-start", x: 0, y: headerH + availH * 0.55 }, () => {
+      para(text, L.lw - 28, "turn-label", "attack-stamp-text", true, clamp(30, 6 * vw, 52));
+    }, { width: L.lw, padding: { start: 14, end: 14 } });
+  }
 }
 // ------------------------------------------------------------------ results
 function resultsScreen(L: Layout): void {
@@ -547,24 +692,35 @@ function resultsScreen(L: Layout): void {
   if (!info) return;
   const { st, humanWon, journeyMet } = info;
   const total = st.scores?.total ?? 0;
+  const series = mode === "series" ? currentSeries() : null;
   screen("results", L, 460, (w) => {
-    heading(L.lw < 520 ? "h1-small" : "h1", humanWon ? tr("You win!") : tr("{name} wins", { name: playerName(st.winner) }), w, "results-heading");
+    heading(L.lw < 520 ? "h1-small" : "h1", roundOutcome(info), w, "results-heading");
     const reasons: Record<string, string> = { "empty-hand": N("Emptied their hand first."), resignation: N("Round ended by resignation."), "move-limit": N("Move limit reached.") };
     para(st.terminalReason && reasons[st.terminalReason] ? tr(reasons[st.terminalReason]!) : String(st.terminalReason ?? ""), w, "tagline", "results-reason", true);
-    if (!L.short) ui.row("results-art-row", () => art("results-art", humanWon ? resultArt.win : resultArt.lose, Math.min(w, 520), clamp(100, L.lh * 0.22, 240), "results-art"), { width: w, justify: "center" });
+    if (!L.short && !series) ui.row("results-art-row", () => art("results-art", humanWon ? resultArt.win : resultArt.lose, Math.min(w, 520), clamp(100, L.lh * 0.22, 240), "results-art"), { width: w, justify: "center" });
     if (journeyMet !== null) para(journeyMet ? tr("Stage goal met ✓") : tr("Stage goal not met — {goal}", { goal: goalText(modeCtx?.stage?.goal) }), w, "goal-line", "goal-line", true);
-    heading("h2", tr("Score: {n} points", { n: total }), w, "results-score", false);
+    heading("h2", humanWon || !st.winner ? tr("Score: {n} points", { n: total }) : tr("{name} scores {n} points", { name: playerName(st.winner), n: total }), w, "results-score", false);
+    if (series) {
+      heading("h2", tr("Series standings"), w, "series-standing", false);
+      para(seriesScores(series) + " / " + series.target, w, "body", "series-result-scores", false);
+      if (series.winner) para(tr("Series champion: {name}", { name: playerName(series.winner) }), w, "goal-line", "series-champion", true);
+      else if (series.hand + 1 === TWIST_HAND) para(tr("Next hand: Draw cards can stack."), w, "goal-line", "series-next-twist", true);
+      if (series.phase === "between") button({ id: "btn-series-next", text: tr("Next hand"), style: PRIMARY(), act: continueSeries }, w);
+    }
     ui.column("breakdown", () => {
       for (const [i, b] of (st.scores?.breakdown ?? []).entries()) {
-        const p = st.players.find((pl) => pl.name === b.name);
-        const who = p && !p.isAI ? tr("You") : b.name;
+        const who = b.player === session?.humanId ? tr("You") : b.name;
         const hand = b.cardsLeft === 1 ? tr("{n} card left", { n: b.cardsLeft }) : tr("{n} cards left", { n: b.cardsLeft });
         const detail = b.detail.length ? " (" + b.detail.map((d) => labelFromEnglish(d.label) + " " + d.value).join(", ") + ")" : "";
         para(`${who} — ${hand}, ${tr("{n} points", { n: b.handValue })}${detail}`, w, "breakdown", `breakdown-${i}`);
       }
     }, { spacing: 5, width: w });
     if (app.lb) para(tr(`starhermit.${app.lb.state}`, app.lb.state === "leaderboardRank" ? { rank: app.lb.rank ?? "" } : null), w, "goal-line", "results-lb", true);
-    button({ id: "btn-play-again", text: tr("Play again"), style: PRIMARY(), act: restartRound }, w);
+    if (!series) button({ id: "btn-play-again", text: mode === "online" ? tr("Online tables") : tr("Play again"), style: PRIMARY(), act: restartRound }, w);
+    if (mode === "daily" || mode === "weekly") button({ id: "btn-result-board", text: tr(mode === "daily" ? "Daily board" : "Weekly board"), act: () => {
+      app.boardKey = mode === "daily" ? "daily-score" : "weekly-score";
+      boardsScreen();
+    } }, w);
     if (mode === "journey" && modeCtx?.stage && C.JOURNEY[modeCtx.stage.index]) button({ id: "btn-next-stage", text: tr("Next stage"), act: nextStage }, w);
     if (mode === "learn" && modeCtx?.lesson && C.LESSONS[C.LESSONS.indexOf(modeCtx.lesson) + 1]) button({ id: "btn-next-lesson", text: tr("Next lesson"), act: nextLesson }, w);
     button({ id: "btn-menu", text: tr("Back to menu"), act: titleScreen }, w);
@@ -590,6 +746,7 @@ function dialogFrame(label: string, L: Layout, maxW: number, closable: boolean, 
 function overlays(L: Layout): void {
   // The colour chooser is mandatory: it shows whenever the human must choose, over everything but a dialog they opened.
   if (!app.overlay && app.screen === "game" && colorChoicePending()) { colorDialog(L); return; }
+  if (!app.overlay && app.screen === "game" && swapChoicePending()) { swapDialog(L); return; }
   switch (app.overlay) {
     case "stage": {
       const st = app.stage;
@@ -607,12 +764,13 @@ function overlays(L: Layout): void {
     }
     case "pause":
       dialogFrame("overlay-pause", L, 780, true, (w) => {
-        heading("h2", tr("Paused"), w, "pause-heading", false);
+        heading("h2", mode === "online" ? tr("Online table") : tr("Paused"), w, "pause-heading", false);
         button({ id: "btn-resume", text: tr("Resume"), style: PRIMARY(), act: closeOverlay }, w);
-        button({ id: "btn-restart", text: tr("Restart round"), act: () => { clearOverlay(); restartRound(); } }, w);
+        if (mode !== "series" && mode !== "online") button({ id: "btn-restart", text: tr("Restart round"), act: () => { clearOverlay(); restartRound(); } }, w);
         button({ id: "btn-pause-settings", text: tr("Settings"), act: openSettings }, w);
-        button({ id: "btn-save-quit", text: tr("Save & quit to menu"), act: saveAndQuit }, w);
-        button({ id: "btn-quit", text: tr("Quit without saving"), act: quitWithoutSaving }, w);
+        if (mode === "online") button({ id: "btn-leave-online", text: tr("Leave table"), act: onlineScreen }, w);
+        else button({ id: "btn-save-quit", text: tr("Save & quit to menu"), act: saveAndQuit }, w);
+        if (mode !== "series" && mode !== "online") button({ id: "btn-quit", text: tr("Quit without saving"), act: quitWithoutSaving }, w);
       });
       break;
     case "settings":
@@ -657,6 +815,20 @@ function overlays(L: Layout): void {
     default: break;
   }
 }
+function swapDialog(L: Layout): void {
+  const s = session!;
+  const st = s.state;
+  const options = R.legalActions(st, s.humanId).actions.filter((a) => a.type === "chooseSwap");
+  dialogFrame("overlay-swap", L, 420, false, (w) => {
+    heading("h2", tr("Choose a hand to swap"), w, "swap-heading");
+    for (const { target } of options) {
+      const seat = st.players.find((p) => p.id === target)!;
+      const text = tr("Swap with {name} · {n} cards", { name: playerName(target), n: seat.hand.length });
+      button({ id: `swap-${seat.id}`, text, act: () => chooseSwap(seat.id) }, w);
+    }
+  });
+}
+
 function colorDialog(L: Layout): void {
   const w = Math.min(780, L.lw * 0.92) - 44;
   ui.dialog("overlay-color", "", true, () => {
@@ -665,8 +837,10 @@ function colorDialog(L: Layout): void {
       // .ce-color-row: 110 × 56 buttons, wrapping
       const gap = 10, bw = 110;
       const per = Math.max(1, Math.min(4, Math.floor((w + gap) / (bw + gap))));
-      ui.row("color-row", () => {
-      for (const c of R.COLORS as ColorId[]) {
+      const colors = R.COLORS as ColorId[];
+      const cols = per >= 4 ? 4 : Math.min(2, per);
+      for (let at = 0; at < colors.length; at += cols) ui.row(`color-row-${at}`, () => {
+      for (const c of colors.slice(at, at + cols)) {
         const label = colorLabel(c);
         const res = ui.id(`color-${c}`).widget(label, {
           role: "button", size: { width: bw, height: 56 },
@@ -681,7 +855,7 @@ function colorDialog(L: Layout): void {
         });
         if (res.activated) chooseColor(c);
       }
-      }, { wrap: true, width: per * bw + (per - 1) * gap, gap, justify: "center", align: "center" });
+      }, { width: w, gap, justify: "center", align: "center" });
     }, { spacing: 12, width: w, align: "center" });
   });
 }

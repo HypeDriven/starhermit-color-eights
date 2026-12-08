@@ -37,6 +37,16 @@ click Quit without saving
 until 200 Practice
 frames 10
 # Settings is below the fold at 960 × 540: Tab from the focused Practice button.
+# Follow the menu through Series, Journey, Daily, Challenges, Learn, Online,
+# Leaderboards, and Opponent history to Settings.
+key Tab 2
+frames 3
+key Tab 2
+frames 3
+key Tab 2
+frames 3
+key Tab 2
+frames 3
 key Tab 2
 frames 3
 key Tab 2

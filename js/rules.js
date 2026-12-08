@@ -18,6 +18,7 @@
     draw2: 'Draw Two', wild: 'Wild', wild4: 'Wild Draw Four',
   };
   const SCORE_VALUES = { skip: 20, reverse: 20, draw2: 20, wild: 50, wild4: 50 };
+  const LAST_CARD_PENALTY = 1;
 
   /* ---------------- seeded RNG (mulberry32) ---------------- */
   function hashSeed(str) {
@@ -60,7 +61,7 @@
   function hashState(state) { return stateHash(cloneState(state)); }
 
   /* ---------------- deck ---------------- */
-  function buildDeck() {
+  function buildDeck(swapHands) {
     const deck = [];
     let n = 0;
     for (const color of COLORS) {
@@ -71,7 +72,8 @@
     }
     for (let i = 0; i < 4; i++) deck.push({ id: 'c' + (n++), kind: 'wild', color: null, rank: null });
     for (let i = 0; i < 4; i++) deck.push({ id: 'c' + (n++), kind: 'wild4', color: null, rank: null });
-    return deck; // 104 cards
+    if (swapHands) for (const color of COLORS) deck.push({ id: 'c' + (n++), kind: 'number', color, rank: 0 });
+    return deck;
   }
   function shuffle(deck, rng) {
     for (let i = deck.length - 1; i > 0; i--) {
@@ -96,7 +98,7 @@
   /* ---------------- config ---------------- */
   function normalizeConfig(cfg) {
     cfg = cfg || {};
-    const playerCount = clampInt(cfg.playerCount, 2, 4, 2);
+    const playerCount = cfg.teams === true ? 4 : clampInt(cfg.playerCount, 2, 4, 2);
     return {
       playerCount,
       stacking: !!cfg.stacking,                 // room option: draw2/draw4 may stack
@@ -112,6 +114,10 @@
       contentId: cfg.contentId ? String(cfg.contentId) : null,
       contentVersion: cfg.contentVersion || 1,
       assists: cfg.assists ? { hint: !!cfg.assists.hint, undo: !!cfg.assists.undo } : { hint: false, undo: false },
+      ...(cfg.teams === true ? { teams: true } : {}),
+      ...(cfg.callLast === true ? { callLast: true } : {}),
+      ...(cfg.swapHands === true ? { swapHands: true } : {}),
+      ...(cfg.playDrawn === true ? { playDrawn: true } : {}),  // a playable drawn card may be played at once
     };
   }
   function clampInt(v, lo, hi, dflt) {
@@ -125,7 +131,7 @@
     const cfg = normalizeConfig(config);
     const rng = rngCreate('rules:' + cfg.seed);
     const decor = rngCreate('decor:' + cfg.seed); // reserved stream; cosmetic only
-    let deck = buildDeck();
+    let deck = buildDeck(cfg.swapHands);
     if (cfg.allowedKinds) deck = deck.filter(c => c.kind === 'number' || cfg.allowedKinds.includes(c.kind));
     if (cfg.palette.length < COLORS.length) {
       deck = deck.filter(c => c.color === null || cfg.palette.includes(c.color));
@@ -176,6 +182,9 @@
       pendingColorChoice: null,
       log: [],
     };
+    if (cfg.playDrawn) state.voids = {};  // playerId -> colour they last drew on (public knowledge)
+    if (cfg.callLast) state.pendingLastCall = null;
+    if (cfg.swapHands) state.pendingSwapChoice = null;
     for (const pl of players) { state.turnCount[pl.id] = 0; state.invalidCounts[pl.id] = 0; }
     if (first.kind === 'wild') {
       state.log.push({ t: 0, ev: 'startWild', color: state.currentColor });
@@ -192,6 +201,22 @@
   /* ---------------- legality ---------------- */
   function topDiscard(state) { return state.discardPile[state.discardPile.length - 1]; }
 
+  function partnerOf(state, playerId) {
+    if (!state.config.teams || state.players.length !== 4) return null;
+    const idx = state.players.findIndex(p => p.id === playerId);
+    return idx < 0 ? null : state.players[(idx + 2) % 4].id;
+  }
+
+  function winnersFor(state) {
+    if (!state.winner) return [];
+    const partner = partnerOf(state, state.winner);
+    return partner ? [state.winner, partner] : [state.winner];
+  }
+
+  function swapTargets(state, actor) {
+    return state.players.filter((p, idx) => idx !== actor && p.connected).map(p => p.id);
+  }
+
   function cardMatches(state, card) {
     if (card.kind === 'wild' || card.kind === 'wild4') return true;
     if (card.color === state.currentColor) return true;
@@ -206,13 +231,20 @@
     if (state.phase !== 'active') return { ok: false, reason: 'round-finished', actions: [] };
     const idx = state.players.findIndex(p => p.id === playerId);
     if (idx < 0) return { ok: false, reason: 'unknown-player', actions: [] };
+    const canCall = state.pendingLastCall?.player === idx && state.players[idx].connected && state.players[idx].hand.length === 1;
+    if (state.pendingSwapChoice) {
+      if (state.pendingSwapChoice.player !== idx) return { ok: false, reason: 'not-your-turn', actions: [] };
+      return { ok: true, actions: swapTargets(state, idx).map(target => ({ type: 'chooseSwap', target })) };
+    }
     if (state.pendingColorChoice) {
       if (state.pendingColorChoice.player !== idx) return { ok: false, reason: 'not-your-turn', actions: [] };
       return { ok: true, actions: COLORS.map(c => ({ type: 'chooseColor', color: c })) };
     }
-    if (idx !== state.currentPlayer) return { ok: false, reason: 'not-your-turn', actions: [] };
+    if (idx !== state.currentPlayer) return canCall ? { ok: true, actions: [{ type: 'callLast' }] }
+      : { ok: false, reason: 'not-your-turn', actions: [] };
     const hand = state.players[idx].hand;
     const actions = [];
+    if (canCall) actions.push({ type: 'callLast' });
     if (state.pendingDraw > 0) {
       if (state.config.stacking) {
         for (const card of hand) {
@@ -220,19 +252,24 @@
           const stacks = (card.kind === 'draw2' && top.kind === 'draw2') ||
                          (card.kind === 'wild4') ||
                          (card.kind === 'draw2' && top.kind === 'wild4' && card.color === state.currentColor);
-          if (stacks) actions.push(playAction(card, state));
+          if (stacks) actions.push(playAction(card, state, idx));
         }
       }
       actions.push({ type: 'draw' }); // absorb the pending penalty
       return { ok: true, actions };
     }
-    for (const card of hand) if (cardMatches(state, card)) actions.push(playAction(card, state));
+    // After drawing a playable card: play that card, or draw again to keep it.
+    const drawn = state.pendingDrawnPlay?.player === idx ? state.pendingDrawnPlay.cardId : null;
+    for (const card of hand) if ((!drawn || card.id === drawn) && cardMatches(state, card)) actions.push(playAction(card, state, idx));
     actions.push({ type: 'draw' });
     return { ok: true, actions };
   }
-  function playAction(card, state) {
+  function playAction(card, state, idx) {
     const a = { type: 'play', cardId: card.id };
     if (card.kind === 'wild' || card.kind === 'wild4') a.needsColor = true;
+    if (state.config.swapHands && card.kind === 'number' && card.rank === 0
+      && (state.players[idx].hand.length > 1 || state.pendingLastCall?.player === idx)
+      && swapTargets(state, idx).length) a.needsTarget = true;
     return a;
   }
   function canPlayCard(state, playerId, cardId) {
@@ -280,6 +317,8 @@
         case 'play': doPlay(next, idx, command, la, events); break;
         case 'draw': doDraw(next, idx, la, events); break;
         case 'chooseColor': doChooseColor(next, idx, command, la, events); break;
+        case 'chooseSwap': doChooseSwap(next, idx, command, la, events); break;
+        case 'callLast': doCallLast(next, idx, la, events); break;
         case 'resign': doResign(next, idx, events); break;
         default:
           noteInvalid(next, idx, 'unknown-command-type');
@@ -291,13 +330,14 @@
     }
     next.turnNumber++;
     next.stats.elapsedTicks++;
-    next.log.push({ t: next.turnNumber, cmd: summarizeCommand(command) });
+    next.log.push({ t: next.turnNumber, cmd: summarizeCommand(command, next.config) });
     return { state: next, events };
   }
-  function summarizeCommand(c) {
+  function summarizeCommand(c, config) {
     const o = { id: c.id, type: c.type, player: c.player };
     if (c.cardId) o.cardId = c.cardId;
     if (c.color) o.color = c.color;
+    if (config.swapHands && c.target) o.target = c.target;
     return o;
   }
   function noteInvalid(state, idx, reason) {
@@ -312,6 +352,12 @@
     if (!card) throw new Error('card-not-in-hand');
     const legal = la.actions.find(a => a.type === 'play' && a.cardId === card.id);
     if (!legal) throw new Error(explainInvalid(state, pl.id, card.id) || 'illegal-card');
+    if (state.config.swapHands && command.target != null && (!legal.needsTarget || !swapTargets(state, idx).includes(command.target))) {
+      throw new Error('invalid-swap-target');
+    }
+
+    expireLastCall(state, events);
+    if (state.pendingDrawnPlay) state.pendingDrawnPlay = null;
 
     pl.hand.splice(pl.hand.indexOf(card), 1);
     state.discardPile.push(card);
@@ -335,8 +381,67 @@
     } else {
       state.currentColor = card.color;
     }
+    if (state.config.swapHands && card.kind === 'number' && pl.hand.length > 0) {
+      if (card.rank === 0 && swapTargets(state, idx).length) {
+        if (command.target) swapHands(state, idx, state.players.findIndex(p => p.id === command.target), events);
+        else {
+          state.pendingSwapChoice = { player: idx };
+          events.push({ ev: 'awaitSwapChoice', player: pl.id });
+          return;
+        }
+      } else if (card.rank === 7) {
+        const target = swapNeighbor(state, idx);
+        if (target !== idx) swapHands(state, idx, target, events);
+      }
+    }
     resolveCardEffects(state, idx, card, events);
     finishTurn(state, idx, events);
+  }
+
+  function swapHands(state, actor, target, events) {
+    const from = state.players[actor];
+    const to = state.players[target];
+    const receivedLast = from.hand.length === 1 && to.hand.length !== 1;
+    const hand = from.hand;
+    from.hand = to.hand;
+    to.hand = hand;
+    events.push({ ev: 'handsSwapped', player: from.id, target: to.id });
+    if (receivedLast) notifyLastCard(state, target, events);
+  }
+
+  function swapNeighbor(state, actor) {
+    for (let idx = nextSeat(state, actor); idx !== actor; idx = nextSeat(state, idx)) {
+      if (state.players[idx].connected) return idx;
+    }
+    return actor;
+  }
+
+  function doChooseSwap(state, idx, command, la, events) {
+    if (!la.actions.some(a => a.type === 'chooseSwap' && a.target === command.target)) throw new Error('invalid-swap-target');
+    state.pendingSwapChoice = null;
+    swapHands(state, idx, state.players.findIndex(p => p.id === command.target), events);
+    finishTurn(state, idx, events);
+  }
+
+  function notifyLastCard(state, idx, events) {
+    events.push({ ev: 'oneCardLeft', player: state.players[idx].id });
+    if (state.config.callLast) state.pendingLastCall = { player: idx };
+  }
+
+  function doCallLast(state, idx, la, events) {
+    if (!la.actions.some(a => a.type === 'callLast')) throw new Error('no-last-card-call');
+    state.pendingLastCall = null;
+    events.push({ ev: 'lastCardCalled', player: state.players[idx].id });
+  }
+
+  function expireLastCall(state, events) {
+    if (!state.pendingLastCall) return;
+    const player = state.players[state.pendingLastCall.player];
+    state.pendingLastCall = null;
+    if (player?.connected && player.hand.length === 1) {
+      const cards = drawCards(state, player, LAST_CARD_PENALTY, events);
+      events.push({ ev: 'lastCardPenalty', player: player.id, amount: cards.length });
+    }
   }
 
   function resolveCardEffects(state, idx, card, events) {
@@ -377,7 +482,13 @@
 
   function doDraw(state, idx, la, events) {
     if (!la.actions.some(a => a.type === 'draw')) throw new Error('draw-not-allowed');
+    expireLastCall(state, events);
     const pl = state.players[idx];
+    if (state.pendingDrawnPlay) {
+      state.pendingDrawnPlay = null;
+      finishTurn(state, idx, events);
+      return;
+    }
     if (state.pendingDraw > 0) {
       const n = state.pendingDraw;
       drawCards(state, pl, n, events);
@@ -386,6 +497,7 @@
       finishTurn(state, idx, events);
       return;
     }
+    if (state.voids) state.voids[pl.id] = state.currentColor;
     const maxDraw = state.config.drawToMatch ? 3 : 1;
     let drew = 0, playable = null;
     while (drew < maxDraw) {
@@ -394,17 +506,22 @@
       if (c && cardMatches(state, c)) { playable = c; break; }
     }
     events.push({ ev: 'drew', player: pl.id, count: drew, playableId: playable ? playable.id : null });
+    if (playable && state.config.playDrawn) {
+      state.pendingDrawnPlay = { player: idx, cardId: playable.id };
+      return;
+    }
     finishTurn(state, idx, events);
   }
 
   function doResign(state, idx, events) {
+    if (idx !== state.currentPlayer) throw new Error('not-your-turn');
     const pl = state.players[idx];
     pl.connected = false;
     events.push({ ev: 'resigned', player: pl.id });
     // In solo vs AI, resign ends the round with the leading opponent as winner.
-    const alive = state.players.filter(p => p.connected);
-    if (state.players.filter(p => !p.isAI).length <= 1) {
-      const others = state.players.filter(p => p.id !== pl.id);
+    if (state.config.teams || state.players.filter(p => !p.isAI).length <= 1) {
+      const partner = partnerOf(state, pl.id);
+      const others = state.players.filter(p => p.id !== pl.id && p.id !== partner);
       others.sort((a, b) => handValue(a.hand) - handValue(b.hand));
       finishRound(state, others[0], 'resignation', events);
       return;
@@ -437,7 +554,7 @@
     const pl = state.players[idx];
     state.turnCount[pl.id] = (state.turnCount[pl.id] || 0) + 1;
 
-    if (pl.hand.length === 1) events.push({ ev: 'oneCardLeft', player: pl.id });
+    if (pl.hand.length === 1) notifyLastCard(state, idx, events);
     if (pl.hand.length === 0) {
       finishRound(state, pl, 'empty-hand', events);
       return;
@@ -445,7 +562,8 @@
     // challenge move limit: counted for the human seat(s)
     if (state.config.moveLimit > 0 && !pl.isAI && state.turnCount[pl.id] >= state.config.moveLimit) {
       // out of moves: best opponent wins
-      const others = state.players.filter(p => p.id !== pl.id);
+      const partner = partnerOf(state, pl.id);
+      const others = state.players.filter(p => p.id !== pl.id && p.id !== partner);
       others.sort((a, b) => handValue(a.hand) - handValue(b.hand));
       events.push({ ev: 'moveLimitHit', player: pl.id, limit: state.config.moveLimit });
       finishRound(state, others[0], 'move-limit', events);
@@ -460,8 +578,11 @@
     state.phase = 'finished';
     state.winner = winner.id;
     state.terminalReason = reason;
+    const winners = winnersFor(state);
+    if (state.config.callLast) state.pendingLastCall = null;
+    if (state.config.swapHands) state.pendingSwapChoice = null;
     const breakdown = state.players
-      .filter(p => p.id !== winner.id)
+      .filter(p => !winners.includes(p.id))
       .map(p => ({
         player: p.id, name: p.name,
         cardsLeft: p.hand.length,
@@ -469,8 +590,8 @@
         detail: p.hand.map(c => ({ label: cardLabel(c), value: cardValue(c) })),
       }));
     const total = breakdown.reduce((s, b) => s + b.handValue, 0);
-    state.scores = { winner: winner.id, total, breakdown, reason };
-    events.push({ ev: 'roundEnd', winner: winner.id, reason, scores: state.scores });
+    state.scores = { winner: winner.id, total, breakdown, reason, ...(state.config.teams ? { winners } : {}) };
+    events.push({ ev: 'roundEnd', winner: winner.id, reason, scores: state.scores, ...(state.config.teams ? { winners } : {}) });
   }
 
   function nextSeat(state, from) {
@@ -488,9 +609,10 @@
   /* ---------------- ties / ranking ---------------- */
   function rankResults(state) {
     // primary objective completion, fewer invalid actions, lower elapsed ticks, stable id
+    const winners = winnersFor(state);
     return state.players.slice().sort((a, b) => {
-      if (a.id === state.winner) return -1;
-      if (b.id === state.winner) return 1;
+      const aWin = winners.indexOf(a.id), bWin = winners.indexOf(b.id);
+      if (aWin !== bWin) return aWin < 0 ? 1 : bWin < 0 ? -1 : aWin - bWin;
       const ia = state.invalidCounts[a.id] || 0, ib = state.invalidCounts[b.id] || 0;
       if (ia !== ib) return ia - ib;
       const va = handValue(a.hand), vb = handValue(b.hand);
@@ -510,6 +632,13 @@
     if (acts[0] && acts[0].type === 'chooseColor') {
       const pl = state.players.find(p => p.id === playerId);
       return { type: 'chooseColor', color: bestColorFor(pl) };
+    }
+    if (acts.some(a => a.type === 'callLast')) return { type: 'callLast' };
+    if (acts[0]?.type === 'chooseSwap') {
+      const partner = partnerOf(state, playerId);
+      const candidates = acts.filter(a => a.target !== partner);
+      return (candidates.length ? candidates : acts).slice().sort((a, b) =>
+        state.players.find(p => p.id === a.target).hand.length - state.players.find(p => p.id === b.target).hand.length)[0];
     }
     if (level === 'easy') return rngPick(rng, acts);
     const plays = acts.filter(a => a.type === 'play');
@@ -534,11 +663,16 @@
       if (nxt && nxt.hand.length <= 2 && (c.kind === 'skip' || c.kind === 'draw2' || c.kind === 'wild4' || c.kind === 'reverse')) s += 60;
       const best = bestColorFor(pl);
       if (c.color === best) s += 5;
+      // starve the next player: keep play on the colour they could not follow
+      if (nxt && c.color && state.voids?.[nxt.id] === c.color) s += 15;
       return { a, s };
     });
     scored.sort((x, y) => y.s - x.s || (x.a.cardId < y.a.cardId ? -1 : 1));
     const pick = scored[0].a;
-    if (pick.needsColor) pick.color = bestColorFor(pl);
+    if (pick.needsColor) {
+      const nxt = state.players[nextSeat(state, state.players.findIndex(p => p.id === playerId))];
+      pick.color = state.voids?.[nxt?.id] || bestColorFor(pl);
+    }
     return pick;
   }
 
@@ -570,6 +704,9 @@
       stats: JSON.parse(JSON.stringify(state.stats)),
       pendingColorChoice: state.pendingColorChoice ? Object.assign({}, state.pendingColorChoice) : null,
       pendingDrawnPlay: state.pendingDrawnPlay ? Object.assign({}, state.pendingDrawnPlay) : null,
+      ...(state.config.playDrawn ? { voids: Object.assign({}, state.voids) } : {}),
+      ...(state.config.callLast ? { pendingLastCall: state.pendingLastCall ? Object.assign({}, state.pendingLastCall) : null } : {}),
+      ...(state.config.swapHands ? { pendingSwapChoice: state.pendingSwapChoice ? Object.assign({}, state.pendingSwapChoice) : null } : {}),
       log: state.log.slice(-64).map(e => JSON.parse(JSON.stringify(e))),
     };
   }
@@ -586,6 +723,8 @@
     s.stats = s.stats || { cardsPlayed: 0, cardsDrawn: 0, actionsUsed: {}, elapsedTicks: 0 };
     s.log = s.log || [];
     s.pendingDrawnPlay = s.pendingDrawnPlay || null;
+    if (s.config.callLast) s.pendingLastCall = s.pendingLastCall || null;
+    if (s.config.swapHands) s.pendingSwapChoice = s.pendingSwapChoice || null;
     s.decorStream = s.decorStream || rngCreate('decor:migrated');
     s.version = RULES_VERSION;
     return s;
@@ -633,6 +772,7 @@
     hashSeed, rngCreate, rngNext, rngInt, rngPick, stableStringify, stateHash, hashState,
     buildDeck, shuffle, cardLabel, cardValue, handValue,
     normalizeConfig, createGame, defaultPlayers,
+    partnerOf, winnersFor,
     legalActions, canPlayCard, explainInvalid, cardMatches, topDiscard,
     applyCommand, aiChoose, bestColorFor, rankResults,
     cloneState, serialize, deserialize, migrate,

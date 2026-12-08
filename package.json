@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "test": "npm run test:unit && npm run test:native",
-    "test:unit": "node --test tests/progress.test.mjs tests/i18n.test.mjs && node tests/rules.test.mjs",
+    "test:unit": "node --test tests/progress.test.mjs tests/i18n.test.mjs tests/series.test.mjs tests/online.test.mjs tests/periods.test.mjs && node tests/rules.test.mjs",
     "test:native": "node tests/native.mjs",
     "test:browser": "node tools/browser-play.mjs .",
     "package": "node tools/package-web.mjs",

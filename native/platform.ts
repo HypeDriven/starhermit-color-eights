@@ -20,6 +20,7 @@
 //   with the rank on the high-score board, and the platform's clock for the
 //   daily's date.
 import type { JsonValue } from "starhermit:engine";
+import type { PeriodProof } from "./period-boards.ts";
 import {
   inviteLink as fetchInviteLink, leaderboards, onPlayerChange, player, serverNow, serverTime,
 } from "starhermit:platform";
@@ -161,7 +162,12 @@ export function nowMs(): number { return serverNow() ?? Date.now(); }
 
 // --- the StarHermit high-score board -------------------------------------------------------
 /** Signed in only: post a won round's points through score-script.js; { posted, rank }. Never rejects. */
-export async function postLeaderboard(total: number): Promise<{ posted: boolean; rank: number | null }> {
-  const r = await leaderboards.submitScore("high-score", Math.max(0, Math.round(total)));
-  return { posted: r.accepted, rank: r.rank };
+export async function postLeaderboard(total: number, proof: PeriodProof | null): Promise<{ posted: boolean; rank: number | null }> {
+  const score = Math.max(0, Math.round(total));
+  try {
+    const r = proof
+      ? await leaderboards.submitScore(proof.board, { score, scores: { "high-score": score }, evidence: { period: proof.period, moves: proof.moves.map(move => ({ ...move })) } })
+      : await leaderboards.submitScore("high-score", score);
+    return { posted: r.accepted, rank: r.rank };
+  } catch { return { posted: false, rank: null }; }
 }

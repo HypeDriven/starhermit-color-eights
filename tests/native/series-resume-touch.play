@@ -1,0 +1,20 @@
+# viewport 390x844
+until 300 Color Eights
+frames 25
+touch =Series
+until 180 Start series
+expect Hand 2 is the only hand with draw stacking.
+frames 16
+touch =Start series
+until 160 Series · Hand 1
+expect You 0 · Vex 0 / 100
+frames 14
+touch =Pause
+until 140 Save & quit to menu
+touch =Save & quit to menu
+until 130 Resume series
+frames 10
+touch =Resume series
+until 160 Series · Hand 1
+expect You 0 · Vex 0 / 100
+save series-resume

@@ -15,7 +15,7 @@ function eq(a, b, msg) { if (a !== b) throw new Error((msg || '') + ' expected '
 function ok(v, msg) { if (!v) throw new Error(msg || 'expected truthy'); }
 
 function autoCmd(state, n) {
-  const pl = state.players[state.currentPlayer];
+  const pl = state.players[state.pendingLastCall?.player ?? state.currentPlayer];
   let cmd = state.pendingColorChoice
     ? { type: 'chooseColor', color: R.bestColorFor(pl) }
     : R.aiChoose(state, pl.id, pl.aiLevel);
@@ -393,6 +393,121 @@ t('lesson rigs: required action is the natural one', () => {
     const la = R.legalActions(s, 'p0');
     ok(la.ok, ls.id);
   }
+});
+
+function houseFixture(flags = {}) {
+  const state = R.createGame({ seed: 'house-fixture', playerCount: 4, ...flags });
+  state.currentColor = 'ember';
+  state.discardPile = [number('top-card', 'ember', 3)];
+  return state;
+}
+
+function number(id, color, rank) { return { id, kind: 'number', color, rank }; }
+let houseCmdSeq = 0;
+function houseCmd(state, player, type, fields = {}) {
+  return R.applyCommand(state, { id: 'house-' + (++houseCmdSeq), player, type, ...fields });
+}
+
+t('teams force four seats, share an across-table win, and score only opposing hands', () => {
+  const s = houseFixture({ teams: true, playerCount: 2 });
+  eq(s.players.length, 4);
+  eq(R.partnerOf(s, 'p0'), 'p2');
+  eq(R.partnerOf(s, 'p1'), 'p3');
+  s.currentPlayer = 2;
+  s.players[0].hand = [number('teammate', 'tide', 9)];
+  s.players[1].hand = [number('opponent1', 'sol', 1)];
+  s.players[2].hand = [number('finisher', 'ember', 4)];
+  s.players[3].hand = [number('opponent2', 'leaf', 5)];
+  const played = houseCmd(s, 'p2', 'play', { cardId: 'finisher' });
+  eq(played.state.winner, 'p2');
+  eq(R.winnersFor(played.state).join(','), 'p2,p0');
+  eq(played.state.scores.breakdown.map(b => b.player).join(','), 'p1,p3');
+  eq(played.state.scores.total, 6);
+  eq(R.rankResults(played.state).slice(0, 2).join(','), 'p2,p0');
+});
+
+t('a caller may act after their turn and a missed call is charged only on an accepted action', () => {
+  const s = houseFixture({ callLast: true });
+  s.players[0].hand = [number('penultimate', 'ember', 4), number('last', 'ember', 9)];
+  const played = houseCmd(s, 'p0', 'play', { cardId: 'penultimate' });
+  eq(played.state.currentPlayer, 1);
+  eq(played.state.pendingLastCall.player, 0);
+  eq(R.legalActions(played.state, 'p0').actions[0].type, 'callLast');
+  eq(houseCmd(played.state, 'p0', 'resign').reason, 'not-your-turn');
+  const invalid = houseCmd(played.state, 'p1', 'play', { cardId: 'missing' });
+  eq(invalid.state.pendingLastCall.player, 0);
+  eq(invalid.state.players[0].hand.length, 1);
+  const missed = houseCmd(played.state, 'p1', 'draw');
+  eq(missed.state.players[0].hand.length, 2);
+  eq(missed.events.find(e => e.ev === 'lastCardPenalty').amount, 1);
+  const called = houseCmd(played.state, 'p0', 'callLast');
+  eq(called.state.currentPlayer, 1);
+  eq(called.state.pendingLastCall, null);
+  ok(!houseCmd(called.state, 'p1', 'draw').events.some(e => e.ev === 'lastCardPenalty'));
+});
+
+t('a zero asks for a target and preserves the pending exchange over save and restore', () => {
+  const s = houseFixture({ swapHands: true, callLast: true });
+  eq(R.buildDeck(true).filter(c => c.rank === 0).length, 4);
+  s.players[0].hand = [number('zero', 'ember', 0), number('left', 'tide', 9)];
+  s.players[2].hand = [number('one', 'leaf', 4), number('two', 'leaf', 6)];
+  const played = houseCmd(s, 'p0', 'play', { cardId: 'zero' });
+  eq(played.state.pendingSwapChoice.player, 0);
+  eq(played.state.pendingLastCall, null);
+  const restored = R.deserialize(R.serialize(played.state));
+  eq(houseCmd(restored, 'p0', 'chooseSwap', { target: 'p0' }).reason, 'invalid-swap-target');
+  const swapped = houseCmd(restored, 'p0', 'chooseSwap', { target: 'p2' });
+  eq(swapped.state.players[0].hand.map(c => c.id).join(','), 'one,two');
+  eq(swapped.state.players[2].hand[0].id, 'left');
+  eq(swapped.state.pendingLastCall.player, 2);
+  eq(swapped.events.find(e => e.ev === 'handsSwapped').target, 'p2');
+  eq(houseCmd(swapped.state, 'p2', 'callLast').state.pendingLastCall, null);
+});
+
+t('a seven swaps with the next seat in the current direction, but a final card still ends the hand', () => {
+  const s = houseFixture({ swapHands: true });
+  s.direction = -1;
+  s.players[0].hand = [number('seven', 'ember', 7), number('left', 'ember', 4)];
+  s.players[3].hand = [number('received', 'leaf', 1)];
+  const swapped = houseCmd(s, 'p0', 'play', { cardId: 'seven' });
+  eq(swapped.state.currentPlayer, 3);
+  eq(swapped.state.players[0].hand[0].id, 'received');
+  eq(swapped.state.players[3].hand[0].id, 'left');
+  s.players[0].hand = [number('last-zero', 'ember', 0)];
+  const won = houseCmd(s, 'p0', 'play', { cardId: 'last-zero' });
+  eq(won.state.phase, 'finished');
+  eq(won.state.winner, 'p0');
+  ok(!won.events.some(e => e.ev === 'handsSwapped'));
+});
+
+t('seeded team matches with swaps and calls retain verified replays', () => {
+  for (let i = 0; i < 7; i++) {
+    const round = autoGame({ seed: 'team-house-' + i, playerCount: 4, teams: true, callLast: true, swapHands: true });
+    eq(round.state.phase, 'finished');
+    ok(R.replayVerify(round.replay).ok);
+    eq(R.winnersFor(round.state).length, 2);
+  }
+});
+
+t('playDrawn: a playable drawn card may be played or kept, and replays verify', () => {
+  let seen = 0;
+  for (let i = 0; i < 30; i++) {
+    const round = autoGame({ seed: 'drawn-' + i, playerCount: 3, playDrawn: true });
+    ok(R.replayVerify(round.replay).ok);
+    let g = R.createGame({ seed: 'drawn-' + i, playDrawn: true });
+    const me = g.players[g.currentPlayer].id;
+    g = R.applyCommand(g, { id: 'd', player: me, type: 'draw' }).state;
+    if (!g.pendingDrawnPlay) continue;
+    seen++;
+    const acts = R.legalActions(g, me).actions;
+    eq(acts.filter(a => a.type === 'play').length, 1);
+    eq(acts.find(a => a.type === 'play').cardId, g.pendingDrawnPlay.cardId);
+    const kept = R.applyCommand(g, { id: 'k', player: me, type: 'draw' }).state;
+    eq(kept.pendingDrawnPlay, null);
+    ok(kept.players[kept.currentPlayer].id !== me);
+  }
+  ok(seen > 0);
+  eq(R.createGame({ seed: 'x' }).config.playDrawn, undefined);
 });
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

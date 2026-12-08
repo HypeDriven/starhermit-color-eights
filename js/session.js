@@ -4,6 +4,7 @@
 (function (global) {
   'use strict';
   const R = global.CERules;
+  const CALL_WINDOW_MS = 4500;
 
   let cmdCounter = 0;
   function nextCommandId(prefix) {
@@ -82,7 +83,7 @@
       emit('events', res.events);
       emit('state', state);
       scheduleAI();
-      armTurnTimer();
+      if (command.type !== 'callLast') armTurnTimer();
       return { ok: true, events: res.events };
     }
 
@@ -110,6 +111,8 @@
     function hint() {
       const la = R0.legalActions(state, humanId);
       if (!la.ok) return { ok: false, reason: la.reason };
+      const call = la.actions.find(a => a.type === 'callLast');
+      if (call) return { ok: true, action: call };
       // hint calls the same legal-action API used by play
       const plays = la.actions.filter(a => a.type === 'play');
       if (plays.length) {
@@ -130,6 +133,14 @@
     function scheduleAI() {
       if (session.finished) return;
       if (aiHandle != null) { session.canceler(aiHandle); aiHandle = null; }
+      const caller = state.pendingLastCall && state.players[state.pendingLastCall.player];
+      if (caller?.isAI && caller.connected) {
+        aiHandle = session.scheduler(() => {
+          aiHandle = null;
+          dispatch({ type: 'callLast', player: caller.id });
+        }, Math.min(session.aiDelayMs, 550));
+        return;
+      }
       if (state.pendingColorChoice) {
         const pl = state.players[state.pendingColorChoice.player];
         if (pl && pl.isAI) {
@@ -146,7 +157,7 @@
           aiHandle = null;
           const cmd = R0.aiChoose(state, cur.id, cur.aiLevel);
           if (cmd) { cmd.player = cur.id; dispatch(cmd); }
-        }, session.aiDelayMs + (cur.aiLevel === 'hard' ? 250 : 0));
+        }, caller ? Math.max(session.aiDelayMs, CALL_WINDOW_MS) : session.aiDelayMs + (cur.aiLevel === 'hard' ? 250 : 0));
       }
     }
 
@@ -163,7 +174,8 @@
         timerHandle = null;
         // hesitation draws a card (or absorbs the penalty)
         emit('events', [{ ev: 'turnTimeout', player: cur.id }]);
-        dispatch({ type: 'draw', player: cur.id });
+        const timedAction = state.pendingSwapChoice ? R0.aiChoose(state, cur.id, cur.aiLevel) : { type: 'draw' };
+        if (timedAction) dispatch({ ...timedAction, player: cur.id });
       }, secs * 1000);
     }
     function stopTurnTimer() {
@@ -209,6 +221,7 @@
     session.pause = pause;
     session.resume = resume;
     session.isHumanTurn = function () {
+      if (state.pendingSwapChoice) return state.players[state.pendingSwapChoice.player].id === humanId;
       if (state.pendingColorChoice) return state.players[state.pendingColorChoice.player].id === humanId;
       return state.phase === 'active' && state.players[state.currentPlayer].id === humanId;
     };

@@ -1,0 +1,19 @@
+# viewport 390x844@2
+until 400 Color Eights
+frames 20
+touch =Learn
+until 120 Interactive lessons
+frames 12
+touch Match a Color
+until 200 Your turn
+frames 20
+save phone-color
+touch =Ember 4
+until 160 Lesson complete
+save phone-color-done
+touch Next lesson
+until 200 Colors do not match here
+frames 16
+touch =Tide 4
+until 160 Lesson complete
+save phone-rank-done

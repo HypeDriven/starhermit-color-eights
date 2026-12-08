@@ -5,10 +5,9 @@ import { localizedCanvasFont as __l10nCanvasFont } from "./l10n/font.ts";
 // lacquered wood rim under a pendant-lamp spotlight whose pool fades into a
 // dark lounge, a dim rim light and hemisphere fill, the floor, distant warm
 // lamp glows at the far wall, dust motes drifting in the lamp cone, and the
-// cards mirroring the rules state — the last four discards scattered at the
-// centre (the top one straight, dropping in as it is played), the draw-pile
-// stack whose height follows the pile, a face-down fan per opponent (up to
-// 14 cards), and a soft ring of the current colour glowing round the discard
+// opponents of the rules state — a face-down fan each (up to 14 cards) and
+// a soft ring of the current colour glowing round the discard spot (the
+// discard and draw piles are the UI's cards)
 // (the theme's accent on the title, where the four eights lie fanned beside
 // a pile). The content theme sets the room's colours; the graphics level
 // sets the look (quality.ts): materials, texture sizes, geometry detail,
@@ -234,8 +233,10 @@ function faceMaterial(card: Card | null, hex: string): Material {
   if (hit) return hit;
   const m = detailed
     ? lit({ map: card ? faceTexture(card, hex) : backTexture(), roughness: 0.42, metalness: 0, clearcoat: look?.reflections ? 0.7 : 0, clearcoatRoughness: 0.12 }, true)
-    : lit({ color: hex, roughness: 0.5 });
+    : lit({ color: hex || "#8a5ab0", roughness: 0.5 });
   if (m instanceof MeshStandardMaterial) { m.envMapIntensity = look?.reflections ? 0.35 : 0; m.envMap = sceneEnv(); }
+  // The opponents' card backs sit outside the lamp pool: a little glow keeps them readable.
+  if (!card && "emissive" in m) (m as MeshStandardMaterial).emissive.set("#2c1a44");
   matCache.set(key, m);
   return m;
 }
@@ -409,7 +410,7 @@ function build(): void {
   for (const b of bokeh) b.mesh.visible = detailed;
   buildMotes(look.budget.motes);
   applyThemeColors();
-  if (lastState !== undefined) sync(lastState, lastColorFor);
+  if (lastState !== undefined) sync(lastState, lastColorFor, lastHumanId);
 }
 function applyThemeColors(): void {
   const t = theme;
@@ -460,7 +461,6 @@ export function applyLook(next: Look): void {
 export function setReducedMotion(on: boolean): void { reducedMotion = on; }
 
 // ---------------------------------------------------------------- state → table
-function hash(str: string): number { let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h / 4294967296; }
 let used = 0;
 function put(card: Card | null, hex: string, x: number, y: number, z: number, rotY: number): Mesh<Material[]> | null {
   if (used >= cardMeshes.length || !geoPlain || !geoRound || !edgeMat) return null;
@@ -508,42 +508,28 @@ function setGlow(hex: string): void {
 
 let lastState: State | null | undefined = undefined;
 let lastColorFor: ((c: Card) => string) | null = null;
-let topCardId: string | null = null;
-let dropMesh: Mesh<Material[]> | null = null, dropStart = 0, dropRestY = 0;
+let lastHumanId = "p0";
 /** Syncs the table to a rules state (null: the title's spread); colorFor(card) is its palette colour. */
-export function sync(state: State | null, colorFor: ((c: Card) => string) | null): void {
+export function sync(state: State | null, colorFor: ((c: Card) => string) | null, humanId = "p0"): void {
   lastState = state;
   lastColorFor = colorFor;
+  lastHumanId = humanId;
   clearCards();
   if (!state) { decorativeSpread(); return; }
-  const shown = state.discardPile.slice(-4);
-  let top: { card: Card; mesh: Mesh<Material[]> } | null = null;
-  shown.forEach((c, i) => {
-    const r1 = hash(c.id), r2 = hash(c.id + "z");
-    const isTop = i === shown.length - 1;
-    const mesh = put(c, colorFor ? colorFor(c) : "#ffffff", isTop ? 0 : (r1 - 0.5) * 0.3, i * 0.006, 0.1 + (isTop ? 0 : (r2 - 0.5) * 0.25), isTop ? (r1 - 0.5) * 0.12 : (r2 - 0.5) * 0.8);
-    if (isTop && mesh) top = { card: c, mesh };
-  });
-  drawPile(state.drawPile.length);
-  const opps = state.players.slice(1);
+  // The discard and draw piles are the UI's own cards; the scene shows the opponents and the colour glow.
+  const localSeat = Math.max(0, state.players.findIndex(p => p.id === humanId));
+  const opps = state.players.slice(localSeat + 1).concat(state.players.slice(0, localSeat));
   const seats = opps.length === 1 ? [[0, -2.55, 0]]
     : opps.length === 2 ? [[-2.2, -1.85, -0.75], [2.2, -1.85, 0.75]]
     : [[-2.75, -0.35, -1.35], [0, -2.6, 0], [2.75, -0.35, 1.35]];
   opps.forEach((p, i) => { const s = seats[i]; if (s) fan(s[0]!, s[1]!, s[2]!, p.hand.length); });
   const cc = state.currentColor;
   setGlow(cc ? (colorFor ? colorFor({ color: cc, kind: "number", id: "_" }) : R.COLOR_INFO[cc].hex) : "#9a93a3");
-  // A newly played card drops onto the pile (not with reduced motion).
-  const t = top as { card: Card; mesh: Mesh<Material[]> } | null;
-  if (t && t.card.id !== topCardId) {
-    if (topCardId !== null && !reducedMotion) { dropStart = time; dropMesh = t.mesh; dropRestY = t.mesh.position.y; }
-    topCardId = t.card.id;
-  } else dropMesh = null;
 }
 /** Title / no round: the four eights fanned on the felt, a draw pile beside them. */
 function decorativeSpread(): void {
   if (lastState !== null && lastState !== undefined) return;
   clearCards();
-  topCardId = null;
   R.COLORS.forEach((c, i) => {
     const off = i - 1.5;
     put({ id: "deco-" + c, kind: "number", color: c, rank: 8 }, R.COLOR_INFO[c].hex, off * 0.62, i * 0.006, 0.25 + Math.abs(off) * 0.12, -off * 0.18);
@@ -567,7 +553,7 @@ export function resize(w: number, h: number, logicalWidth: number): void {
   camera.lookAt(0, -1.4, 0.35);
 }
 
-/** Each frame: ambient motion (glow, lamp, far lamps, motes) and the drop of a newly played card. */
+/** Each frame: ambient motion (glow, lamp, far lamps, motes). */
 export function update(dtIn: number): void {
   const dt = Math.min(0.25, Math.max(0, dtIn));
   const moving = !reducedMotion;
@@ -582,15 +568,5 @@ export function update(dtIn: number): void {
     for (const b of bokeh) b.mat.opacity = 0.9;
   }
   if (moving) animateMotes(time);
-  if (dropMesh) {
-    if (!moving) { dropMesh.position.y = dropRestY; dropMesh.rotation.z = 0; dropMesh = null; }
-    else {
-      const k = Math.min(1, (time - dropStart) / 0.32);
-      const e = 1 - Math.pow(1 - k, 3);
-      dropMesh.position.y = dropRestY + (1 - e) * 0.9;
-      dropMesh.rotation.z = (1 - e) * 0.25;
-      if (k >= 1) dropMesh = null;
-    }
-  }
   void glowHex;
 }

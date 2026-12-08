@@ -21,10 +21,10 @@ import "./classic.ts";
 import { frame, levelSettings, onFixedUpdate, onQuit, onRender, onResume, onStart, onSuspend, onUpdate, onPreferencesChange, preferences, setFixedRate, clipboard } from "starhermit:engine";
 import { onAction } from "starhermit:input";
 import * as ui from "starhermit:ui";
-import { onSessionEnded, onPlayerChange, requestSignIn } from "starhermit:platform";
+import { launchContext, onSessionEnded, onPlayerChange, requestSignIn } from "starhermit:platform";
 import {
   Content as C, Rules as R, Sessions,
-  type Card, type ColorId, type Command, type Config, type GameEvent, type Lesson, type PlayerSpec, type SessionInstance, type Stage, type State, type Challenge, type Daily, type Snapshot,
+  type Card, type ColorId, type Command, type Config, type GameEvent, type Lesson, type PlayerSpec, type SessionInstance, type Stage, type State, type Challenge, type Daily, type Weekly, type Snapshot,
 } from "./classic.ts";
 import * as audio from "./audio.ts";
 import { sfx } from "./audio.ts";
@@ -34,11 +34,16 @@ import { lookFor } from "./quality.ts";
 import * as render from "./render.ts";
 import { drawScreens } from "./screens.ts";
 import { initStyles, setDetailed } from "./style.ts";
+import { advanceSeries, beginSeries, checkpointSeries, currentSeries } from "./series.ts";
+import { handConfig, TWIST_HAND, type SeriesRecord, type SeriesTarget } from "./series-model.ts";
+import { closeOnlineLobby, connectOnline, initOnline, leaveOnlineHand, openOnlineLobby } from "./online.ts";
+import { boardPeriod, getScores, keepScore, periodProof, type BoardKey, type ScoreView } from "./period-boards.ts";
+import { opponentHistory, recordOpponentHistory } from "./opponent-history.ts";
 
-export type Mode = "practice" | "journey" | "daily" | "challenge" | "learn";
-export type ScreenName = "title" | "practice" | "journey" | "challenges" | "learn" | "game" | "results";
+export type Mode = "practice" | "journey" | "daily" | "challenge" | "learn" | "series" | "weekly" | "online";
+export type ScreenName = "title" | "practice" | "journey" | "challenges" | "learn" | "game" | "results" | "series" | "online" | "boards" | "history";
 export type OverlayName = "stage" | "pause" | "settings" | "lesson";
-export interface ModeCtx { stage?: Stage; lesson?: Lesson; challenge?: Challenge; daily?: Daily }
+export interface ModeCtx { stage?: Stage; lesson?: Lesson; challenge?: Challenge; daily?: Daily; weekly?: Weekly }
 export interface ResultsInfo { st: State; humanWon: boolean; journeyMet: boolean | null }
 
 const STEP_MS = 1000 / 60;
@@ -55,10 +60,22 @@ export const app = {
   overlayOpenedFrame: 0,
   focusNext: null as string | null,
   /** The practice table's choices, kept while the setup screen is open. */
-  practice: { players: 2, level: "medium", undo: true },
+  practice: { players: 2, level: "medium", undo: true, teams: false, callLast: false, swapHands: false },
+  seriesSetup: { players: 2, level: "medium", target: 100 as SeriesTarget },
   results: null as ResultsInfo | null,
   lb: null as { state: "leaderboardPosting" | "leaderboardRank" | "leaderboardPosted" | "leaderboardNotPosted"; rank?: number | null } | null,
+  boardKey: "daily-score" as BoardKey,
+  boardView: null as ScoreView | null,
+  historyRows: [] as ReturnType<typeof opponentHistory>,
+  historyIndex: 0,
   hint: null as { cardId: string; until: number } | null,
+  ruleNotice: null as { text: string; until: number } | null,
+  /** What happened since the human last acted, shown at the table. */
+  feed: [] as string[],
+  /** The card just played flying to the discard: from the hand (below) or an opponent (above). */
+  fly: null as { until: number; mine: boolean } | null,
+  /** A large callout when an attack lands (penalty or skip). */
+  stamp: null as { text: string; until: number } | null,
   signedOut: false,
 };
 export let session: SessionInstance | null = null;
@@ -69,7 +86,18 @@ let lessonAwaiting: string | null = null;
 let progressRecorded = false;
 let lastDrawPileLen = -1;
 let suspended = false;
+let boardRequest = 0;
+let displayedPeriod = "";
+let nextBoardRefresh = 0;
 const now = (): number => frame().time;
+const FLY_SECONDS = 0.4;
+/** How far the played card still has to travel: 1 at the start, 0 once landed (negative from an opponent). */
+export function flightOffset(): number {
+  const fly = app.fly;
+  if (!fly) return 0;
+  const k = Math.max(0, Math.min(1, (fly.until - now()) / FLY_SECONDS));
+  return (fly.mine ? 1 : -1) * k * k;
+}
 
 export const ACHIEVEMENTS: Record<string, string> = {
   "first-win": N("Win your first round"),
@@ -121,7 +149,7 @@ export function labelFromEnglish(label: string): string {
 }
 export function playerName(id: string | null | undefined): string {
   const p = session?.state.players.find((pl) => pl.id === id);
-  if (p && !p.isAI) return tr("You");
+  if (p && p.id === session?.humanId) return tr("You");
   return p ? p.name : String(id ?? "");
 }
 const REASONS: Record<string, string> = {
@@ -131,6 +159,8 @@ const REASONS: Record<string, string> = {
   "stacking-requires-draw-card": N("stack a Draw card or take the penalty"),
   "card-not-in-hand": N("that card is not in your hand"),
   "round-finished": N("the round is over"),
+  "invalid-swap-target": N("choose another seat to swap with"),
+  "no-last-card-call": N("there is no last card to call"),
 };
 export function reasonText(reason: string | null | undefined): string { return reason && REASONS[reason] ? tr(REASONS[reason]!) : String(reason ?? ""); }
 export function goalText(g: Stage["goal"] | undefined): string {
@@ -174,13 +204,77 @@ function themeOf(stage: Stage | null) { return C.THEMES[stage ? C.journeyTheme(s
 
 // ------------------------------------------------------------------ title and menus
 export function titleScreen(): void {
+  if (app.screen === "online") closeOnlineLobby();
   teardownSession();
   render.setTheme(themeOf(null));
   render.sync(null, null);
   showScreen("title", resumeSnapshot() ? "btn-resume-round" : "btn-practice");
   announce(tr("Color Eights main menu"));
 }
-export function practiceSetup(): void { showScreen("practice", "set-players"); }
+export function practiceSetup(): void { showScreen("practice", app.practice.teams ? "set-level" : "set-players"); }
+export function onlineScreen(): void {
+  teardownSession();
+  render.setTheme(themeOf(null));
+  render.sync(null, null);
+  openOnlineLobby();
+  showScreen("online");
+}
+export function selectBoard(key: BoardKey): void {
+  const request = ++boardRequest;
+  app.boardKey = key;
+  app.boardView = null;
+  displayedPeriod = boardPeriod(key);
+  void getScores(key).then(view => { if (request === boardRequest) app.boardView = view; });
+}
+export function boardsScreen(): void {
+  showScreen("boards");
+  selectBoard(app.boardKey);
+}
+export function historyScreen(): void {
+  app.historyRows = opponentHistory();
+  app.historyIndex = 0;
+  showScreen("history");
+}
+export function seriesOpen(): void {
+  const series = currentSeries();
+  if (series && series.phase !== "complete") runSeries(series);
+  else showScreen("series", "series-players");
+}
+export function startSeries(): void {
+  const { players, level, target } = app.seriesSetup;
+  const seed = `series-${Math.floor(platform.nowMs()).toString(36)}`;
+  runSeries(beginSeries(seed, aiPlayers(players, level), target));
+}
+export function continueSeries(): void {
+  const series = advanceSeries();
+  if (series) runSeries(series);
+}
+function runSeries(series: SeriesRecord): void {
+  if (series.phase === "complete") return;
+  const snap = series.snapshot;
+  if (snap) {
+    teardownSession();
+    mode = "series";
+    modeCtx = null;
+    lessonAwaiting = null;
+    session = Sessions.createSession({
+      config: handConfig(series), restoreState: snap.state, mode,
+      humanId: snap.humanId, sessionId: snap.sessionId, aiDelayMs: AI_DELAY_MS, ...stepTimers,
+    });
+    session.humanDraws = snap.humanDraws;
+    wireSession();
+    if (series.phase === "between") {
+      const st = session.state;
+      resultsScreen({ st, humanWon: st.winner === session.humanId, journeyMet: null });
+      return;
+    }
+    gameScreen();
+    session.resume();
+  } else {
+    newSession(handConfig(series), "series", null, [...series.seats]);
+  }
+  if (series.hand === TWIST_HAND) announce(tr("Twist hand: Draw cards can stack."));
+}
 export function journeyScreen(): void { showScreen("journey", "stage-1"); }
 export function challengesScreen(): void { showScreen("challenges", "challenge-0"); }
 export function learnScreen(): void { showScreen("learn", "lesson-0"); }
@@ -206,6 +300,10 @@ export function resumeRound(): void {
   if (mode === "journey") { const stage = C.JOURNEY.find((s) => s.id === id); modeCtx = stage ? { stage } : null; }
   else if (mode === "challenge") { const challenge = C.CHALLENGES.find((c) => c.config.contentId === id); modeCtx = challenge ? { challenge } : null; }
   else if (mode === "daily" && /^daily-\d{4}-\d{2}-\d{2}$/.test(id)) modeCtx = { daily: C.dailyForDate(id.slice(6)) };
+  else if (mode === "weekly" && /^weekly-\d{4}-\d{2}-\d{2}$/.test(id)) {
+    const timestamp = Date.parse(id.slice(7) + "T00:00:00Z");
+    if (Number.isFinite(timestamp)) modeCtx = { weekly: C.weeklyForTime(timestamp) };
+  }
   session = Sessions.createSession({ config: st.config, restoreState: snap.state, mode, humanId: snap.humanId, sessionId: snap.sessionId, aiDelayMs: AI_DELAY_MS, ...stepTimers });
   session.humanDraws = Math.max(0, Number(snap.humanDraws) || 0);
   session.replay = snap.replay || null;
@@ -220,22 +318,28 @@ function aiPlayers(count: number, level: string): PlayerSpec[] {
 }
 export function startPractice(): void {
   const f = app.practice;
+  const count = f.teams ? 4 : f.players;
   newSession({
     seed: "practice-" + Math.floor(platform.nowMs()).toString(36),
-    playerCount: f.players,
+    playerCount: count,
     stacking: settings.stacking,
     drawToMatch: settings.drawToMatch,
     assists: { hint: true, undo: f.undo },
-  }, "practice", null, aiPlayers(f.players, f.level));
+    teams: f.teams, callLast: f.callLast, swapHands: f.swapHands, playDrawn: true,
+  }, "practice", null, aiPlayers(count, f.level));
 }
 export function startJourneyStage(st: Stage): void {
   const cfg = C.journeyConfig(st);
   newSession(cfg, "journey", { stage: st }, aiPlayers(cfg.playerCount, st.aiLevel || "easy"));
 }
 export function startDaily(): void {
-  const dateStr = new Date(platform.nowMs()).toISOString().slice(0, 10);
+  const dateStr = C.utcDate(platform.nowMs());
   const daily = C.dailyForDate(dateStr);
   newSession(daily.config, "daily", { daily }, aiPlayers(daily.config.playerCount, "medium"));
+}
+export function startWeekly(): void {
+  const weekly = C.weeklyForTime(platform.nowMs());
+  newSession(weekly.config, "weekly", { weekly }, aiPlayers(weekly.config.playerCount, "medium"));
 }
 export function startChallenge(ch: Challenge): void {
   newSession(ch.config, "challenge", { challenge: ch }, aiPlayers(ch.config.playerCount, ch.aiLevel || "medium"));
@@ -264,6 +368,17 @@ function newSession(config: Config, modeName: Mode, ctx: ModeCtx | null, players
   gameScreen();
   sfx("shuffle");
 }
+function mountOnline(next: SessionInstance): void {
+  closeOnlineLobby();
+  session = next;
+  mode = "online";
+  modeCtx = null;
+  lessonAwaiting = null;
+  app.ruleNotice = null;
+  wireSession();
+  gameScreen();
+  if (next.finished) onRoundEnd(next.state);
+}
 function wireSession(): void {
   const s = session!;
   progressRecorded = false;
@@ -274,21 +389,41 @@ function wireSession(): void {
   s.on("events", onEvents);
   lastDrawPileLen = s.state.drawPile.length;
   s.on("state", (st) => {
+    if (s.mode === "series") checkpointSeries(s, st);
     if (st.drawPile.length > lastDrawPileLen) sfx("shuffle"); // discard pile recycled
     lastDrawPileLen = st.drawPile.length;
-    render.sync(st, cardHex);
+    render.sync(st, cardHex, s.humanId);
     if (st.phase === "finished") onRoundEnd(st);
   });
   s.on("error", () => undefined);
-  render.sync(s.state, cardHex);
+  if (s.mode === "series") checkpointSeries(s, s.state);
+  render.sync(s.state, cardHex, s.humanId);
 }
 function teardownSession(): void {
   if (session) { session.pause(); session = null; }
+  if (mode === "online" || app.screen === "online") leaveOnlineHand();
+  mode = null;
+  modeCtx = null;
   timers.length = 0;
   app.overlay = null;
   app.hint = null;
+  app.ruleNotice = null;
+  app.feed = [];
+  app.stamp = null;
+  app.fly = null;
 }
 function gameScreen(): void { showScreen("game", null); }
+
+function showRuleNotice(text: string): void {
+  app.ruleNotice = { text, until: now() + 3.4 };
+  announce(text);
+}
+
+/** Announces a table event and keeps it in the visible play-by-play. */
+function tell(text: string): void {
+  app.feed = [...app.feed, text].slice(-3);
+  announce(text);
+}
 
 function onEvents(events: GameEvent[]): void {
   const s = session;
@@ -298,32 +433,58 @@ function onEvents(events: GameEvent[]): void {
       case "cardPlayed": {
         const c = ev.card!;
         sfx(c.kind === "number" ? "card" : "action");
-        announce(tr("{name} played {card}", { name: playerName(ev.player), card: cardLabel(c) }));
+        if (!preferences().reducedMotion) app.fly = { until: now() + FLY_SECONDS, mine: ev.player === s.humanId };
+        tell(tr("{name} played {card}", { name: playerName(ev.player), card: cardLabel(c) }));
         break;
       }
       case "drew":
         sfx("draw");
-        announce(tr(ev.count! > 1 ? "{name} drew {n} cards" : "{name} drew {n} card", { name: playerName(ev.player), n: ev.count ?? 1 }));
+        tell(tr(ev.count! > 1 ? "{name} drew {n} cards" : "{name} drew {n} card", { name: playerName(ev.player), n: ev.count ?? 1 }));
         break;
       case "penaltyTaken":
         sfx("penalty");
-        announce(tr("{name} took the {n}-card penalty", { name: playerName(ev.player), n: ev.amount ?? 0 }));
+        app.stamp = { text: `${playerName(ev.player)} +${ev.amount ?? 0}`, until: now() + 2.2 };
+        tell(tr("{name} took the {n}-card penalty", { name: playerName(ev.player), n: ev.amount ?? 0 }));
         break;
-      case "skipped": announce(tr("{name} was skipped", { name: playerName(ev.player) })); break;
-      case "reversed": sfx("action"); announce(tr("Direction of play reversed")); break;
+      case "skipped": {
+        const text = ev.player === s.humanId ? tr("You were skipped") : tr("{name} was skipped", { name: playerName(ev.player) });
+        app.stamp = { text, until: now() + 2.2 };
+        tell(text);
+        break;
+      }
+      case "reversed": sfx("action"); tell(tr("Direction of play reversed")); break;
       case "colorChosen":
-        announce(tr("Color is now {color}", { color: colorLabel(ev.color!) }));
+        tell(tr("Color is now {color}", { color: colorLabel(ev.color!) }));
         if (mode === "learn" && lessonAwaiting === "chooseColor" && ev.player === "p0" && modeCtx?.lesson) completeLesson(modeCtx.lesson);
         break;
-      case "oneCardLeft": sfx("onecard"); announce(tr("{name} has one card left", { name: playerName(ev.player) })); break;
-      case "turnTimeout": announce(tr("{name} ran out of time and drew", { name: playerName(ev.player) })); break;
+      case "oneCardLeft": sfx("onecard"); tell(ev.player === s.humanId ? tr("You have one card left") : tr("{name} has one card left", { name: playerName(ev.player) })); break;
+      case "lastCardCalled":
+        sfx("onecard");
+        showRuleNotice(ev.player === s.humanId ? tr("You called your last card.") : tr("{name} called their last card.", { name: playerName(ev.player) }));
+        break;
+      case "lastCardPenalty":
+        if (ev.amount) {
+          sfx("penalty");
+          showRuleNotice(ev.player === s.humanId
+            ? tr("Missed call. You drew one card.")
+            : tr("{name} missed the call and drew one card.", { name: playerName(ev.player) }));
+        }
+        break;
+      case "handsSwapped":
+        sfx("action");
+        showRuleNotice(ev.player === s.humanId
+          ? tr("You swapped hands with {name}.", { name: playerName(ev.target) })
+          : ev.target === s.humanId ? tr("{name} swapped hands with you.", { name: playerName(ev.player) })
+            : tr("{name} swapped hands with {target}.", { name: playerName(ev.player), target: playerName(ev.target) }));
+        break;
+      case "turnTimeout": tell(tr("{name} ran out of time and drew", { name: playerName(ev.player) })); break;
       case "moveLimitHit": announce(tr("Move limit reached")); break;
       case "invalidAction":
         if (ev.player === s.humanId) { sfx("invalid"); announce(tr("That move is not legal: {reason}", { reason: reasonText(ev.reason) })); }
         break;
       case "undone": sfx("undo"); announce(tr("Move undone")); break;
       case "turnPassed": if (ev.next === s.humanId && !s.finished) sfx("turn"); break;
-      case "roundEnd": sfx(ev.winner === s.humanId ? "win" : "lose"); break;
+      case "roundEnd": sfx((ev.winners ?? [ev.winner]).includes(s.humanId) ? "win" : "lose"); break;
       default: break;
     }
   }
@@ -331,11 +492,15 @@ function onEvents(events: GameEvent[]): void {
 
 // ------------------------------------------------------------------ the human seat
 /** Whether the human may act on the table now (no dialog, their turn or not). */
-export function tableLive(): boolean { return !!session && app.screen === "game" && !session.finished && !app.overlay && !colorChoicePending(); }
+export function tableLive(): boolean { return !!session && app.screen === "game" && !session.finished && !app.overlay && !colorChoicePending() && !swapChoicePending(); }
 /** The human must choose a colour (the mandatory chooser). */
 export function colorChoicePending(): boolean {
   const st = session?.state;
   return !!st && !!st.pendingColorChoice && st.players[st.pendingColorChoice.player]?.id === session!.humanId && !session!.finished;
+}
+export function swapChoicePending(): boolean {
+  const st = session?.state;
+  return !!st?.pendingSwapChoice && st.players[st.pendingSwapChoice.player]?.id === session!.humanId && !session!.finished;
 }
 function lessonAllows(command: Command, card: Card | undefined): boolean {
   if (mode !== "learn" || !modeCtx?.lesson) return true;
@@ -366,18 +531,23 @@ function dispatchHuman(command: Command): void {
   const s = session;
   if (!s || s.finished) return;
   command.player = s.humanId;
-  const card = command.cardId ? s.state.players[0]!.hand.find((c) => c.id === command.cardId) : undefined;
+  const card = command.cardId ? s.state.players.find((p) => p.id === s.humanId)?.hand.find((c) => c.id === command.cardId) : undefined;
   if (!lessonAllows(command, card)) {
     announce(tr(modeCtx!.lesson!.hintText));
     sfx("invalid");
     return;
   }
+  const before = app.feed;
+  app.feed = [];
   const res = s.dispatch(command);
   if (res.ok) lessonAdvanced();
+  else app.feed = before;
 }
 export function playCard(cardId: string): void { sfx("select"); dispatchHuman({ type: "play", cardId }); }
 export function drawCard(): void { dispatchHuman({ type: "draw" }); }
 export function chooseColor(color: ColorId): void { sfx("select"); dispatchHuman({ type: "chooseColor", color }); }
+export function chooseSwap(target: string): void { sfx("select"); dispatchHuman({ type: "chooseSwap", target }); }
+export function callLastCard(): void { dispatchHuman({ type: "callLast" }); }
 export function showHint(): void {
   const s = session;
   if (!s) return;
@@ -386,9 +556,10 @@ export function showHint(): void {
   if (!h.ok || !h.action) { announce(tr("No hint available right now")); return; }
   sfx("hint");
   if (h.action.type === "play") {
-    announce(tr("Hint: play {card}", { card: cardLabel(s.state.players[0]!.hand.find((c) => c.id === h.action!.cardId)) }));
+    announce(tr("Hint: play {card}", { card: cardLabel(s.state.players.find((p) => p.id === s.humanId)?.hand.find((c) => c.id === h.action!.cardId)) }));
     app.hint = { cardId: h.action.cardId!, until: now() + 1.6 };
   } else if (h.action.type === "draw") announce(tr("Hint: draw a card"));
+  else if (h.action.type === "callLast") announce(tr("Hint: call your last card"));
   else announce(tr("Hint: choose your strongest color"));
 }
 export function doUndo(): void {
@@ -414,13 +585,20 @@ export function restartRound(): void {
   if (mode === "challenge" && modeCtx?.challenge) return startChallenge(modeCtx.challenge);
   if (mode === "learn" && modeCtx?.lesson) return startLesson(modeCtx.lesson);
   if (mode === "daily") return startDaily();
+  if (mode === "weekly") return startWeekly();
+  if (mode === "online") return onlineScreen();
   if (mode === "practice" && s) {
-    return newSession(s.state.config, "practice", null, s.state.players.map((p) => ({ id: p.id, name: p.name, isAI: p.isAI, aiLevel: p.aiLevel })));
+    return newSession({ ...s.state.config, seed: "practice-" + Math.floor(platform.nowMs()).toString(36) }, "practice", null, s.state.players.map((p) => ({ id: p.id, name: p.name, isAI: p.isAI, aiLevel: p.aiLevel })));
   }
   titleScreen();
 }
 export function saveAndQuit(): void {
-  if (session && !session.finished) { platform.getDoc().snapshot = session.snapshot(); platform.persist(); }
+  if (session && !session.finished) {
+    if (mode === "series") {
+      if (!checkpointSeries(session, session.state)) { toast(tr("Series could not be saved on this device.")); return; }
+    }
+    else { platform.getDoc().snapshot = session.snapshot(); platform.persist(); }
+  }
   titleScreen();
 }
 export function quitWithoutSaving(): void {
@@ -433,9 +611,10 @@ function onRoundEnd(st: State): void {
   if (progressRecorded || !session) return;
   progressRecorded = true;
   const doc = platform.getDoc();
-  doc.snapshot = null;
+  if (mode !== "series" && mode !== "online") doc.snapshot = null;
+  recordOpponentHistory(session, platform.nowMs());
   const p = doc.progress;
-  const humanWon = st.winner === session.humanId;
+  const humanWon = R.winnersFor(st).includes(session.humanId);
   const total = st.scores?.total ?? 0;
   p.stats.roundsPlayed++;
   if (humanWon) {
@@ -480,18 +659,35 @@ function resultsScreen(info: ResultsInfo): void {
   app.overlay = null;
   app.results = info;
   app.lb = null;
-  // StarHermit high-score board: a won ranked round's points (not Practice or Learn).
-  if (info.humanWon && mode !== "learn" && mode !== "practice" && platform.signedIn()) {
-    const line = { state: "leaderboardPosting" as const };
-    app.lb = line;
-    void platform.postLeaderboard(info.st.scores?.total ?? 0).then((r) => {
-      if (app.lb !== line) return;
-      app.lb = { state: !r.posted ? "leaderboardNotPosted" : r.rank ? "leaderboardRank" : "leaderboardPosted", rank: r.rank };
-    });
+  if (info.humanWon && (mode === "daily" || mode === "weekly" || mode === "journey" || mode === "challenge")) {
+    const points = info.st.scores?.total ?? 0;
+    let proof = null;
+    keepScore("high-score", "", points, tr("You"));
+    if (mode === "daily" && modeCtx?.daily) {
+      proof = periodProof(session, "daily-score", modeCtx.daily.date);
+      if (modeCtx.daily.date === boardPeriod("daily-score")) keepScore("daily-score", modeCtx.daily.date, points, tr("You"));
+    } else if (mode === "weekly" && modeCtx?.weekly) {
+      proof = periodProof(session, "weekly-score", modeCtx.weekly.date);
+      if (modeCtx.weekly.date === boardPeriod("weekly-score")) keepScore("weekly-score", modeCtx.weekly.date, points, tr("You"));
+    }
+    if (platform.signedIn()) {
+      const line = { state: "leaderboardPosting" as const };
+      app.lb = line;
+      void platform.postLeaderboard(points, proof).then((r) => {
+        if (app.lb !== line) return;
+        app.lb = { state: !r.posted ? "leaderboardNotPosted" : r.rank ? "leaderboardRank" : "leaderboardPosted", rank: r.rank };
+      });
+    }
   }
-  showScreen("results", "btn-play-again");
+  showScreen("results", mode === "series" ? currentSeries()?.phase === "between" ? "btn-series-next" : "btn-menu" : "btn-play-again");
   const total = info.st.scores?.total ?? 0;
-  announce(info.humanWon ? tr("You win.") + " " + tr("Score {n} points.", { n: total }) : tr("{name} wins.", { name: playerName(info.st.winner) }) + " " + tr("Score {n} points.", { n: total }));
+  const outcome = info.st.config.teams ? roundOutcome(info)
+    : info.humanWon ? tr("You win.") : tr("{name} wins.", { name: playerName(info.st.winner) });
+  announce(outcome + " " + tr("Score {n} points.", { n: total }));
+}
+export function roundOutcome(info: ResultsInfo): string {
+  if (info.st.config.teams) return info.humanWon ? tr("Your team wins!") : tr("{name}’s team wins", { name: playerName(info.st.winner) });
+  return info.humanWon ? tr("You win!") : tr("{name} wins", { name: playerName(info.st.winner) });
 }
 export function nextStage(): void {
   const st = modeCtx?.stage;
@@ -521,7 +717,7 @@ onAction((e) => {
   if (e.action === "cancel") {
     if (app.overlay) { if (fresh) closeOverlay(); }
     else if (app.screen === "game" && session && !session.finished && fresh) pauseGame();
-    else if (fresh && (app.screen === "practice" || app.screen === "journey" || app.screen === "challenges" || app.screen === "learn")) titleScreen();
+    else if (fresh && app.screen !== "game" && app.screen !== "results" && app.screen !== "title") titleScreen();
     return;
   }
   if (!tableLive()) return;
@@ -548,18 +744,28 @@ onStart(() => {
   setFixedRate(60);
   initStyles();
   platform.initPlatform();
+  initOnline(mountOnline, toast);
   audio.loadSfx();
   render.setReducedMotion(preferences().reducedMotion);
   applyLook();
   titleScreen();
+  const invited = launchContext()?.sessionId;
+  if (invited) {
+    onlineScreen();
+    connectOnline(invited);
+  }
 });
 onPreferencesChange((p) => render.setReducedMotion(p.reducedMotion));
-platform.onSettingsChange(() => { if (session) render.sync(session.state, cardHex); });
+platform.onSettingsChange(() => { if (session) render.sync(session.state, cardHex, session.humanId); });
 onSessionEnded(() => {
   app.signedOut = true;
   toast(tr("starhermit.signedOut"));
 });
-onPlayerChange((p) => { if (p) app.signedOut = false; });
+onPlayerChange((p) => {
+  if (p) app.signedOut = false;
+  if (app.screen === "boards") selectBoard(app.boardKey);
+  if (app.screen === "history") historyScreen();
+});
 onSuspend(() => {
   // A hidden window halts the AI and the turn timer (the browser build's visibilitychange).
   suspended = true;
@@ -588,6 +794,12 @@ onUpdate((dt) => {
   audio.update();
   const t0 = now();
   if (app.hint && t0 > app.hint.until) app.hint = null;
+  if (app.ruleNotice && t0 > app.ruleNotice.until) app.ruleNotice = null;
+  if (app.stamp && t0 > app.stamp.until) app.stamp = null;
+  if (app.screen === "boards" && t0 >= nextBoardRefresh) {
+    nextBoardRefresh = t0 + 1;
+    if (displayedPeriod !== boardPeriod(app.boardKey)) selectBoard(app.boardKey);
+  }
 });
 onRender(__l10nRender(() => {
   const f = frame();

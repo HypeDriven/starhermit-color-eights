@@ -18,19 +18,22 @@ export interface Config {
   seed: string; playerCount: number; handSize?: number; stacking?: boolean; drawToMatch?: boolean; moveLimit?: number;
   turnTimerSec?: number; allowedKinds?: Kind[]; palette?: ColorId[]; contentId?: string; contentVersion?: number;
   assists?: { hint: boolean; undo: boolean };
+  teams?: boolean; callLast?: boolean; swapHands?: boolean; playDrawn?: boolean;
 }
 export interface Breakdown { player: string; name: string; cardsLeft: number; handValue: number; detail: { label: string; value: number }[] }
 export interface State {
   version: number; config: Config & { assists: { hint: boolean; undo: boolean }; turnTimerSec: number };
   players: Player[]; drawPile: Card[]; discardPile: Card[]; currentColor: ColorId; currentPlayer: number; direction: number;
-  pendingDraw: number; phase: "active" | "finished"; turnNumber: number; turnCount: Record<string, number>;
+  pendingDraw: number; voids?: Record<string, ColorId>; pendingDrawnPlay?: { player: number; cardId: string } | null; phase: "active" | "finished"; turnNumber: number; turnCount: Record<string, number>;
   winner: string | null; terminalReason: "empty-hand" | "resignation" | "move-limit" | null;
-  scores: { winner: string; total: number; breakdown: Breakdown[]; reason: string } | null;
+  scores: { winner: string; winners?: string[]; total: number; breakdown: Breakdown[]; reason: string } | null;
   pendingColorChoice: { player: number } | null;
+  pendingLastCall?: { player: number } | null;
+  pendingSwapChoice?: { player: number } | null;
 }
-export interface Action { type: "play" | "draw" | "chooseColor"; cardId?: string; color?: ColorId }
-export interface Command { type: string; player?: string; cardId?: string; color?: ColorId; id?: string }
-export interface GameEvent { ev: string; player?: string; card?: Card; count?: number; amount?: number; color?: ColorId; next?: string; reason?: string; winner?: string }
+export interface Action { type: "play" | "draw" | "chooseColor" | "chooseSwap" | "callLast"; cardId?: string; color?: ColorId; target?: string; needsTarget?: boolean }
+export interface Command { type: string; player?: string; cardId?: string; color?: ColorId; id?: string; target?: string }
+export interface GameEvent { ev: string; player?: string; card?: Card; count?: number; amount?: number; color?: ColorId; next?: string; reason?: string; winner?: string; winners?: string[]; target?: string }
 
 export interface Snapshot { sessionId: string; mode: string; humanId: string; state: string; humanDraws: number; replay: unknown; savedAt: number }
 export interface SessionInstance {
@@ -59,6 +62,7 @@ export interface Lesson {
 }
 export interface Challenge { id: string; name: string; desc: string; goalLabel: string; config: Config; aiLevel?: string; special?: string }
 export interface Daily { id: string; date: string; config: Config }
+export interface Weekly extends Daily { variant: number }
 
 export interface Progress {
   journey: Record<string, { goalMet: boolean; best: number; stars?: number }>; tutorials: Record<string, boolean>; achievements: Record<string, number>;
@@ -71,6 +75,8 @@ export interface GameSettings { palette: string; stacking: boolean; drawToMatch:
 interface RulesApi {
   COLORS: ColorId[]; COLOR_INFO: Record<ColorId, { label: string; hex: string; shape: "diamond" | "wave" | "leaf" | "sun" }>;
   KIND_LABEL: Record<Kind, string>;
+  partnerOf(s: State, playerId: string): string | null;
+  winnersFor(s: State): string[];
   legalActions(s: State, playerId: string): { ok: boolean; actions: Action[]; reason?: string };
   explainInvalid(s: State, playerId: string, cardId: string): string | null;
   topDiscard(s: State): Card | undefined;
@@ -82,6 +88,7 @@ interface ContentApi {
   JOURNEY: Stage[]; LESSONS: Lesson[]; CHALLENGES: Challenge[];
   journeyConfig(st: Stage): Config; journeyTheme(st: Stage): string; goalMet(st: Stage, s: State, humanDraws: number): boolean;
   rigLessonState(R: RulesApi, ls: Lesson): State; dailyForDate(date: string): Daily;
+  utcDate(ms: number): string; weeklyForTime(ms: number): Weekly;
 }
 interface SessionApi {
   createSession(opts: {

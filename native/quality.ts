@@ -9,10 +9,9 @@
 // tier's anchor level (quantum, molecular, terrestrial, galactic), at most
 // four times the tier's budget. The game sets the shadow-map size itself: at
 // engine.minor 23 and up the runtime keeps a light's mapSize whatever the
-// level. The runtime owns the rest of what the old Graphics tab did: Auto and
-// the level choice, render scale and the pixel-ratio cap, adaptive
-// resolution, the frame-rate limit and readout. The per-category overrides of
-// the old tab are not offered (the runtime's Options choose a level).
+// level. The runtime owns Auto, frame pacing, and the effect-buffer budget.
+// The game's level specifies its effect ceilings. Custom in StarHermit Options
+// applies the player's reductions to rendered frames.
 import { levelSettings, type GraphicsLevel, type LevelSettings, type QualityTier } from "starhermit:engine";
 import type { AntialiasMode } from "starhermit:scene";
 
