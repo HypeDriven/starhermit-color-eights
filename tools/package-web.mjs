@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { platformSource } from './build-platform.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const fallback = join(homedir(), 'sh/runtime/1.59.0/starhermit-1.59.0-linux-x86_64/starhermit');
+const fallback = join(homedir(), 'sh/runtime/1.62.0/starhermit-1.62.0-linux-x86_64/starhermit');
 const exe = process.env.STARHERMIT || (existsSync(fallback) ? fallback : null);
 if (!exe) { console.error('set STARHERMIT to the engine runtime'); process.exit(1); }
 writeFileSync(join(root, 'score-script.js'), platformSource());
