@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T07:00:59.058717+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-12-17T09:39:59.715173+00:00",
+    "coverArtUpdatedAt": "2026-12-19T18:15:54.087082+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-12-17T09:39:59.691377+00:00",
+      "deployedAt": "2026-12-19T18:15:54.024893+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.62.0",
+      "engineVersion": "1.72.0",
       "deployWarning": null
     },
     "description": "Match colors or ranks, play action cards, and race to empty your hand in a lively shedding card game.",
@@ -36,10 +36,10 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-12-17T09:39:59.896Z",
-  "sourceCommit": "dbcbf14826f497fe30a93ae4f629521ff7e931a3",
-  "bytesReceived": 2355184,
-  "archiveSha256": "c5ba9ca619deaf7680918d13d99cc1c5e1c8904b70ab055e29ddc975df5acc37",
+  "publishedAt": "2026-12-19T18:15:54.367Z",
+  "sourceCommit": "7c94b41c051a7600e52a5496d572597869dc4674",
+  "bytesReceived": 2355190,
+  "archiveSha256": "7b48d02d72eb9d921ba111055b64de8612fe8bc88370f737f8f0c233b9507d73",
   "indexSha256": "2c9d814271a1e7d0a627e3b1d4a5abf595a5c8b79ae5c797de255ca56173c831",
   "result": {
     "staged": false,
@@ -48,10 +48,10 @@
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 2355184,
+    "bytesReceived": 2355190,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.62.0",
+    "engineVersion": "1.72.0",
     "deployWarning": null
   },
   "liveVerification": {
